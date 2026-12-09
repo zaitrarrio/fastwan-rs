@@ -70,10 +70,19 @@ cargo build --release --features cuda      # + CUDA (no CUDA toolkit needed to b
 
 ```bash
 task setup            # cargo fetch and a toolchain check
-task weights          # checkpoint + TAEHV into ./fastwan
+task weights          # checkpoint + TAEHV into ./fastwan (full HuggingFace tree)
 task build            # WebGPU + CPU; task build:cuda on NVIDIA
 task clip             # UMT5 embed, then out/<prompt>-832x480x81-s7.mp4
 ```
+
+`fastwan download` fetches the same full HuggingFace tree
+(`FastVideo/FastWan2.1-T2V-1.3B-Diffusers` + TAEHV) into `./fastwan` — the
+public repo needs no token (`HF_TOKEN` is sent when set) — with resume,
+SHA-256 verification where the source publishes hashes, and a disk-space
+pre-check. Short on bandwidth, or no text encoder needed?
+`fastwan download --source r2` fetches a ready-to-generate quantized
+checkpoint + TAEHV from the public bucket instead of the full tree. See
+[`docs/weights-download.md`](docs/weights-download.md).
 
 `task clip PROMPT="a crowded night market in the rain" SEED=3 BACKEND=wgpu` reuses `./gallery` when that prompt was encoded before. `task embed:gallery` encodes `web/gallery-prompts.txt`. `task serve` is the local studio. `task clip:causal` is the causal rollout and needs a converted causal checkpoint as `TRANSFORMER` (see below) — the dense FastVideo transformer degenerates to noise, then black. `MEMORY=memrope` is History Forcing's memory; `UPSCALE=` and `UPSCALE_X=2` pass the upscaler through.
 

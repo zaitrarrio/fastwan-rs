@@ -18,6 +18,7 @@ use fastwan_model::{
 };
 use std::path::{Path, PathBuf};
 
+mod download;
 mod gallery;
 mod serve;
 mod upscale;
@@ -206,6 +207,56 @@ enum Cmd {
         /// The gallery directory (created; existing prompts are kept).
         #[arg(long)]
         out_dir: PathBuf,
+    },
+    /// Download weights: by default the full Hugging Face tree
+    /// (`FastVideo/FastWan2.1-T2V-1.3B-Diffusers`: transformer + UMT5 text
+    /// encoder + tokenizer) plus the TAEHV decoder, into `--dir`. With
+    /// `--source r2`, fetch a ready-to-generate quantized checkpoint, the
+    /// TAEHV decoder, and optionally the upscaler and the prompt gallery
+    /// from the public `fastwan-public` R2 bucket
+    /// (https://weights.fastwan.dev/v1, no credentials). The Hugging Face
+    /// repo is public, so no token is required; when `HF_TOKEN` is set in
+    /// the environment it is sent as a Bearer token. See
+    /// `docs/weights-download.md`.
+    Download {
+        /// Where the files land (created). Same default as
+        /// `scripts/weights/download.sh` (`MODEL_DIR`).
+        #[arg(long, default_value = download::DEFAULT_DIR)]
+        dir: PathBuf,
+        /// Where the weights come from.
+        #[arg(long, value_enum, default_value = "huggingface")]
+        source: download::SourceKind,
+        /// The Hugging Face revision (branch, tag or commit) for the
+        /// default source.
+        #[arg(long, default_value = "main")]
+        revision: String,
+        /// A manifest variant key (repeatable): f4, f16, i8, sf16, si8, sf4.
+        /// Default f4: the 4-bit checkpoint the repo's phone / Metal-class
+        /// path uses, and the smallest download. R2 only: Hugging Face
+        /// hosts a single bf16 transformer.
+        #[arg(long = "variant")]
+        variants: Vec<String>,
+        /// Skip the TAEHV decoder (`taew2_1.safetensors`): every generate
+        /// needs it, so it is fetched by default.
+        #[arg(long, default_value_t = false)]
+        no_tae: bool,
+        /// Also fetch the ×4 upscaler (`realesr-animevideov3.safetensors`).
+        /// R2 only.
+        #[arg(long, default_value_t = false)]
+        upscaler: bool,
+        /// Also fetch the prompt gallery (`gallery/`). R2 only.
+        #[arg(long, default_value_t = false)]
+        gallery: bool,
+        /// Manifest + file base URL for `--source r2` (default the bucket's
+        /// custom domain).
+        #[arg(long, default_value = download::DEFAULT_BASE_URL)]
+        base_url: String,
+        /// Print the plan (files, sizes, disk check) and download nothing.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Re-download files that are already present and valid.
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
     /// Generate a clip from precomputed UMT5 prompt embeddings.
     Generate {
@@ -640,6 +691,29 @@ fn main() -> Result<()> {
                 schedule,
             )?)
         }
+        Cmd::Download {
+            dir,
+            source,
+            revision,
+            variants,
+            no_tae,
+            upscaler,
+            gallery,
+            base_url,
+            dry_run,
+            force,
+        } => download::run(download::Options {
+            dir,
+            variants,
+            no_tae,
+            upscaler,
+            gallery,
+            base_url,
+            dry_run,
+            force,
+            source,
+            revision,
+        })?,
         Cmd::Worker {
             test_input,
             work_dir,
