@@ -119,8 +119,10 @@ State and invariants only; the reasoning is in `docs/design.md`.
   per step (`Backend::mark`, `clock::StepClock`) instead of a sync, so the
   next step's host noise draw (~42 ms for 81 frames on a 4-core host) runs
   under the device's forward. `FASTWAN_STEP_SYNC=1` restores the sync per
-  step. Same queued work, so byte-identical by construction; not yet
-  measured on a GPU.
+  step. On an RTX PRO 6000 Server Edition (256-core host): byte-identical
+  with and without both switches, and no faster (denoise 1.58 s either
+  way): that host never made the GPU wait. CUDA `check` 70 / 70
+  (`docs/runs/2026-12-10-runpod-pro6000-lazy-steps`).
 - Rentals: `scripts/vast/` (no SSH; R2 command channel). Arm a destroy timer
   at rent time, `timeout` every command, run the decisive work first.
 - WebGPU refuses software adapters for bench/generate/serve
