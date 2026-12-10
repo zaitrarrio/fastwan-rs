@@ -130,6 +130,16 @@ State and invariants only; the reasoning is in `docs/design.md`.
   dense stays clean, so auto picks dense there
   (`docs/runs/2026-11-14-vast-4090-short-clips-vsa`). The VSA
   CPU path is fastvideo-rs's host oracle; keep GPU kernels checked against it.
+- No host wait in the step loop (fastvideo-rs's lazy step events and
+  device-residency rule, its `docs/perf/h3-denoise-graphs.md` / ADR-0003):
+  CUDA `upload` / `upload_table` / `write` go through a pinned ring
+  (`UploadRing`, 128 MB, sources ≤ 32 MB; `FASTWAN_CUDA_NO_PIN=1` restores
+  the pageable copy + stream sync each), and the DMD loop records an event
+  per step (`Backend::mark`, `clock::StepClock`) instead of a sync, so the
+  next step's host noise draw (~42 ms for 81 frames on a 4-core host) runs
+  under the device's forward. `FASTWAN_STEP_SYNC=1` restores the sync per
+  step. Same queued work, so byte-identical by construction; not yet
+  measured on a GPU.
 - Rentals: `scripts/vast/` (no SSH; R2 command channel). Arm a destroy timer
   at rent time, `timeout` every command, run the decisive work first.
   The boot pulls the weights with weights-rs's `weights plan -j 32` (its
