@@ -122,7 +122,10 @@ State and invariants only; the reasoning is in `docs/design.md`.
   step. On an RTX PRO 6000 Server Edition (256-core host): byte-identical
   with and without both switches, and no faster (denoise 1.58 s either
   way): that host never made the GPU wait. CUDA `check` 70 / 70
-  (`docs/runs/2026-12-10-runpod-pro6000-lazy-steps`).
+  (`docs/runs/2026-12-10-runpod-pro6000-lazy-steps`). `causal.rs` packs
+  cache prefixes with `kv_store` (all heads in one call; CUDA does it as
+  one `cuMemcpy2DAsync`), never a copy per head: `--causal` 237 frames
+  11.5 → 11.36 s, byte-identical (`docs/runs/2026-12-10-runpod-pro6000-round2`).
 - Rentals: `scripts/vast/` (no SSH; R2 command channel). Arm a destroy timer
   at rent time, `timeout` every command, run the decisive work first.
 - WebGPU refuses software adapters for bench/generate/serve
