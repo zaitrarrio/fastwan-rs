@@ -16,6 +16,7 @@ safetensors = "0.8.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tiny_http = "0.12.0"
+weights = { git = "https://github.com/zaitrarrio/weights-rs", rev = "349e2214c014f6f39da2c64211325fb4fdc503e6" }
 ureq = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]

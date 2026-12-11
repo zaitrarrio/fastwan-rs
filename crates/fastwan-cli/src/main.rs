@@ -131,6 +131,15 @@ impl Shape {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// The weight trees a variant needs: what is on disk (`status`, offline,
+    /// the default), `fetch` (Hub, or R2 through `--plan`), `verify`, `list`.
+    /// weights-rs's trees over `src/weights.tsv`; `fastwan weights --help`
+    /// for the flags.
+    #[command(disable_help_flag = true)]
+    Weights {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Memory plan for a device, before allocating anything.
     Plan {
         #[command(flatten)]
@@ -504,10 +513,15 @@ fn resolve(kind: BackendKind) -> BackendKind {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::Weights { args } = &cli.cmd {
+        let table = weights::trees::Table::parse(include_str!("weights.tsv"))?;
+        std::process::exit(weights::trees::run("fastwan", args, &table)?);
+    }
     if matches!(cli.cmd, Cmd::Check { .. } | Cmd::Plan { .. }) {
         ALLOW_SW.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     match cli.cmd {
+        Cmd::Weights { .. } => unreachable!("handled above"),
         Cmd::Plan {
             shape,
             vram_gib,
@@ -1608,4 +1622,19 @@ fn tiny_check(
         "system RAM: 8 GiB; UMT5: not shipped (server encodes, or precompute with fastwan encode)"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod weights_table {
+    /// The table parses and every variant names trees it has.
+    #[test]
+    fn parses_with_the_variants() {
+        let t = weights::trees::Table::parse(include_str!("weights.tsv")).unwrap();
+        for v in ["fastwan", "fastwan-int8", "fastwan-int4", "self-forcing"] {
+            assert!(
+                t.variants.iter().any(|(n, _)| *n == v),
+                "{v} has no weights entry"
+            );
+        }
+    }
 }
