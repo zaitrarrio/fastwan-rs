@@ -150,6 +150,14 @@ State and invariants only; the reasoning is in `docs/design.md`.
   The boot pulls the weights with weights-rs's `weights plan -j 32` (its
   release binary, `FASTWAN_WEIGHTS_URL`, or `<run>/bin/weights`; curl per
   file when the CLI fails, skipping complete files).
+- `fastwan weights [status|fetch|verify|list]` is weights-rs's `trees`
+  command over `crates/fastwan-cli/src/weights.tsv` (FastWan 1.3B, its
+  quantized DiTs, TAEHV, Self-Forcing f16; variants `fastwan`,
+  `fastwan-int8`, `fastwan-int4`, `self-forcing`). Trees land at
+  `DIR/<tree>/` with a `.weights.tsv` record; R2 only through a presigned
+  plan (`scripts/weights/plan.py`). The Vast boot runs it
+  (`FASTWAN_WEIGHTS`, default `-v fastwan`; `/w/fastwan` keeps the old
+  layout as links). A new tree or variant means a table line.
 - WebGPU refuses software adapters for bench/generate/serve
   (`FASTWAN_ALLOW_SOFTWARE=1` overrides): a missing driver dependency makes
   wgpu fall back to llvmpipe silently.

@@ -208,6 +208,23 @@ with `--adapter adapter_model.safetensors:0.5`; the strength is the guidance
 knob. On an RTX PRO 6000 Server Edition a 832×480×81 clip takes 24.9 s after
 load (4 × 5.65 s) in 33 GB (`docs/runs/2026-11-19-vast-pro6000-wan14b-plug`).
 
+## Weights
+
+`fastwan weights` is weights-rs's `trees` command over
+`crates/fastwan-cli/src/weights.tsv`:
+
+```
+fastwan weights list                            # trees and variants
+fastwan weights -v fastwan-int4 --dir /w        # what is on disk, what is missing (offline)
+fastwan weights fetch -v fastwan --dir /w [--plan plan.json]
+fastwan weights verify --dir /w
+```
+
+Trees land at `DIR/<tree>/` with a `.weights.tsv` record. FastWan's
+Diffusers tree comes from the Hub; the quantized DiTs, TAEHV and
+Self-Forcing are in R2 only, through a presigned plan
+(`scripts/weights/plan.py -v VARIANT > plan.json`), never keys on a box.
+
 ## WebGPU test page
 
 `web/fastwan-webgpu-bench.html` runs the backend's WGSL kernels in the
