@@ -1662,7 +1662,7 @@ impl Backend for Cuda {
         assert!(d <= 384, "attention_wide kernel supports d <= 384");
         self.launch(
             &self.f.attention_wide,
-            Self::elems(sq),
+            (sq.div_ceil(8) as u32, 1, 1),
             (256, 1, 1),
             &[
                 Arg::P(self.ptr(q)),
