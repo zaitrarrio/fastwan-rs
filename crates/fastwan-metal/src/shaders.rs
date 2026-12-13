@@ -25,6 +25,7 @@ const COMMON: &str = include_str!("shaders/common.metal");
 const LINEAR: &str = include_str!("shaders/linear.metal");
 const CONV: &str = include_str!("shaders/conv.metal");
 const ATTENTION: &str = include_str!("shaders/attention.metal");
+const ATTENTION_WIDE: &str = include_str!("shaders/attention_wide.metal");
 const FLASH: &str = include_str!("shaders/flash.metal");
 const NORM: &str = include_str!("shaders/norm.metal");
 const HEADS: &str = include_str!("shaders/head_split.metal");
@@ -48,6 +49,7 @@ pub(crate) const KEYS: &[&str] = &[
     "norm",
     "head_split",
     "attention",
+    "attention_wide",
     "flash",
     "kv_store",
     "pack",
@@ -103,6 +105,7 @@ pub(crate) fn key_source(key: &str) -> Option<String> {
         "norm" => NORM.to_string(),
         "head_split" => HEADS.to_string(),
         "attention" => ATTENTION.to_string(),
+        "attention_wide" => ATTENTION_WIDE.to_string(),
         "flash" => FLASH.to_string(),
         "kv_store" => KV.to_string(),
         "pack" => PACK.to_string(),

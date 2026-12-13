@@ -9,9 +9,11 @@ pub mod dit;
 pub mod pipeline;
 pub mod taehv;
 pub mod upscale;
+pub mod vae;
 
 pub use causal::{CausalConfig, CausalRollout};
 pub use dit::{Attention, WanDit};
-pub use pipeline::{Event, Options, Pipeline, Timings, Video};
+pub use pipeline::{Decoder, DecoderKind, Event, Options, Pipeline, Timings, Video};
 pub use taehv::TaeHv;
 pub use upscale::Upscaler;
+pub use vae::WanVae;

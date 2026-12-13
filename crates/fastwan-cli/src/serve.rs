@@ -6,8 +6,10 @@
 //!
 //! ```text
 //! GET  /                         the demo page (web/demo.html)
-//! GET  /api/info                 backend, model, limits, ready / error
-//! POST /api/generate             {prompt, width, height, frames, seed?, upscale?} → {id}
+//! GET  /api/info                 backend, model, limits, ready / error,
+//!                                decoder (primary) + decoders (available)
+//! POST /api/generate             {prompt, width, height, frames, seed?, upscale?,
+//!                                decoder?: "taehv"|"vae"} → {id}
 //! POST /api/generate-latents     same request, but the job's output is the
 //!                                denoised latent (see `fastwan_core::latent`),
 //!                                not decoded video — the tiny split's primary
@@ -39,11 +41,11 @@ use fastwan_core::{
     geometry::Geometry,
     rng::Rng,
     schedule::DmdSchedule,
-    weights::{SafetensorsDir, Synthetic, missing, tae_manifest, wan_manifest},
+    weights::{SafetensorsDir, Synthetic, missing, wan_manifest},
 };
 use fastwan_model::{
     dit::WanDit,
-    pipeline::{Event, Options, Pipeline},
+    pipeline::{Decoder, DecoderKind, Event, Options, Pipeline},
     taehv::TaeHv,
 };
 use serde_json::{Value, json};
@@ -68,7 +70,11 @@ pub enum Weights {
     Synthetic { gallery: Option<PathBuf> },
     Real {
         transformer: PathBuf,
-        tae: PathBuf,
+        /// `taew2_1.safetensors`, when TAEHV weights are available.
+        tae: Option<PathBuf>,
+        /// The stock Wan VAE (`vae/` dir or its safetensors), when
+        /// available. Both present = both resident, per-request choice.
+        vae: Option<PathBuf>,
         text: TextSource,
     },
 }
@@ -161,6 +167,10 @@ pub struct Settings {
     pub text_quant: TextQuant,
     /// Startup encoder warm-up policy (see `Warm`).
     pub warm: Warm,
+    /// Primary decoder (`--decoder`, default taehv): the one a request
+    /// gets when it does not pick. The other decoder is also resident
+    /// when its weights are available (see `Weights::Real`).
+    pub decoder: DecoderKind,
 }
 
 impl Settings {
@@ -171,6 +181,30 @@ impl Settings {
             (Weights::Synthetic { .. }, _) => vec![2],
             (_, Some(_)) => vec![2, 4],
             _ => vec![],
+        }
+    }
+
+    /// Decoders a request may pick, primary first. The synthetic model
+    /// is TAEHV-only; a real engine offers whichever of TAEHV / stock
+    /// VAE it has weights for (both, when both were found).
+    pub fn decoders(&self) -> Vec<DecoderKind> {
+        match &self.weights {
+            Weights::Synthetic { .. } => vec![DecoderKind::Taehv],
+            Weights::Real { tae, vae, .. } => {
+                let mut v = vec![self.decoder];
+                let other = match self.decoder {
+                    DecoderKind::Taehv => DecoderKind::Vae,
+                    DecoderKind::Vae => DecoderKind::Taehv,
+                };
+                let other_present = match other {
+                    DecoderKind::Taehv => tae.is_some(),
+                    DecoderKind::Vae => vae.is_some(),
+                };
+                if other_present {
+                    v.push(other);
+                }
+                v
+            }
         }
     }
 }
@@ -226,6 +260,8 @@ struct Job {
     /// Latents jobs only: the denoised latent `[C, T, H, W]` f32.
     latents: Option<Vec<f32>>,
     latent_geometry: Option<Geometry>,
+    /// Decoder the request picked (`None` = the engine's primary).
+    decoder: Option<DecoderKind>,
     /// Where the embeddings came from: "fresh" | "hit" | "gallery" |
     /// "synthetic" ("" until the job has been encoded).
     cache: String,
@@ -243,6 +279,7 @@ impl Job {
             "total_s": self.total_s, "frames": self.frames, "error": self.error,
             "upscale": self.upscale, "upscale_s": self.upscale_s,
             "output": self.output.name(), "cache": self.cache, "cache_key": self.cache_key,
+            "decoder": self.decoder.map(|d| d.name()),
             "latent": self.latent_geometry.map(|g| {
                 let (lt, lh, lw) = g.latent();
                 json!({"channels": 16, "latent_frames": lt, "latent_h": lh, "latent_w": lw})
@@ -598,9 +635,15 @@ pub fn engine<B: Backend>(
                 dim: cfg.text_dim,
                 only,
             };
+            if s.decoder == DecoderKind::Vae {
+                return Err(anyhow!(
+                    "the synthetic engine has no stock VAE (TAEHV only):                      drop --decoder vae, or serve real weights with --model-dir"
+                ));
+            }
             let pipe = Pipeline {
                 dit: WanDit::load_with(&be, cfg, &src, s.quant)?,
-                tae: TaeHv::load(&be, tcfg, &src)?,
+                decoder: Decoder::Tae(TaeHv::load(&be, tcfg, &src)?),
+                alt_decoder: None,
                 schedule: DmdSchedule::fastwan_1_3b(),
             };
             (
@@ -612,16 +655,34 @@ pub fn engine<B: Backend>(
         Weights::Real {
             transformer,
             tae,
+            vae,
             text,
         } => {
             let cfg = WanConfig::fastwan_1_3b();
-            let tcfg = TaeConfig::from_file_name(&tae.to_string_lossy())
-                .unwrap_or_else(TaeConfig::taew2_1);
-            if tcfg.latent_channels != cfg.out_channels {
-                return Err(anyhow!(
-                    "{} is not a Wan 2.1 decoder; use taew2_1.safetensors",
-                    tae.display()
-                ));
+            // The primary decoder's weights must be here (main checks
+            // too, before binding; this is the engine-side guard).
+            match (s.decoder, tae, vae) {
+                (DecoderKind::Taehv, None, _) => {
+                    return Err(anyhow!(
+                        "no TAEHV weights: pass --tae <taew2_1.safetensors>                          (fetch: `fastwan weights fetch -v fastwan --dir <dir>`, then                          --tae <dir>/auxiliary/tae/taew2_1.safetensors), or start with                          --decoder vae --vae <model-dir>/vae"
+                    ));
+                }
+                (DecoderKind::Vae, _, None) => {
+                    return Err(anyhow!(
+                        "--decoder vae but no stock VAE weights: pass --vae <model-dir>/vae                          (fetch: `fastwan weights fetch -v fastwan --dir <dir>`, then                          --vae <dir>/fastwan21-1.3b/vae), or use the default --decoder taehv"
+                    ));
+                }
+                _ => {}
+            }
+            if let Some(tae) = tae {
+                let tcfg = TaeConfig::from_file_name(&tae.to_string_lossy())
+                    .unwrap_or_else(TaeConfig::taew2_1);
+                if tcfg.latent_channels != cfg.out_channels {
+                    return Err(anyhow!(
+                        "{} is not a Wan 2.1 decoder; use taew2_1.safetensors",
+                        tae.display()
+                    ));
+                }
             }
             stage("checking the checkpoint");
             let w = SafetensorsDir::open(transformer)?;
@@ -629,15 +690,6 @@ pub fn engine<B: Backend>(
             if !miss.is_empty() {
                 return Err(anyhow!(
                     "{} DiT tensors missing, e.g. {:?}",
-                    miss.len(),
-                    &miss[..miss.len().min(3)]
-                ));
-            }
-            let tw = SafetensorsDir::open(tae)?;
-            let miss = missing(&tw, &tae_manifest(&tcfg));
-            if !miss.is_empty() {
-                return Err(anyhow!(
-                    "{} TAEHV tensors missing, e.g. {:?}",
                     miss.len(),
                     &miss[..miss.len().min(3)]
                 ));
@@ -678,15 +730,35 @@ pub fn engine<B: Backend>(
                 .unwrap_or("");
             stage("loading the transformer onto the GPU (1.4B parameters)");
             let dit = WanDit::load_with(&be, cfg, &w, s.quant)?;
-            stage("loading the TAEHV decoder");
-            let tae = TaeHv::load(&be, tcfg, &tw)?;
+            // Both decoders resident when both weights are available,
+            // so a request can pick per clip; --decoder is the primary.
+            let mut taehv = None;
+            if let Some(tae) = tae {
+                stage("loading the TAEHV decoder");
+                taehv = Some(Decoder::Tae(crate::load_taehv(&be, tae)?.0));
+            }
+            let mut stock = None;
+            if let Some(vae) = vae {
+                stage("loading the stock Wan VAE decoder");
+                stock = Some(Decoder::Vae(crate::load_wan_vae(&be, vae)?));
+            }
+            let (decoder, alt_decoder) = match s.decoder {
+                DecoderKind::Taehv => (taehv.expect("checked above"), stock),
+                DecoderKind::Vae => (stock.expect("checked above"), taehv),
+            };
+            let decoders_label = match (&decoder, &alt_decoder) {
+                (_, Some(_)) => "TAEHV + stock VAE",
+                (Decoder::Tae(_), None) => "TAEHV",
+                (Decoder::Vae(_), None) => "stock VAE",
+            };
             let pipe = Pipeline {
                 dit,
-                tae,
+                decoder,
+                alt_decoder,
                 schedule: DmdSchedule::fastwan_1_3b(),
             };
             let model = format!(
-                "FastWan2.1-T2V-1.3B{stored} · DMD 3 steps · TAEHV{}",
+                "FastWan2.1-T2V-1.3B{stored} · DMD 3 steps · {decoders_label}{}",
                 if matches!(text, Text::Gallery(..)) {
                     " · prompt gallery"
                 } else {
@@ -772,6 +844,8 @@ pub fn engine<B: Backend>(
         let mut info = shared.info.lock().unwrap();
         info["ready"] = json!(true);
         info["model"] = json!(model);
+        info["decoder"] = json!(pipe.decoder_kind().name());
+        info["decoders"] = json!(pipe.decoders().iter().map(|d| d.name()).collect::<Vec<_>>());
         info["backend"] = json!(be.name());
         info["upscale"] = json!(s.upscales());
         info["load_s"] = json!(t0.elapsed().as_secs_f64());
@@ -783,10 +857,17 @@ pub fn engine<B: Backend>(
     );
 
     for id in rx {
-        let Some((prompt, geometry, seed, upscale, output)) = shared.with(id, |j| {
+        let Some((prompt, geometry, seed, upscale, output, decoder)) = shared.with(id, |j| {
             j.started = Some(Instant::now());
             j.stage = Stage::Encoding;
-            (j.prompt.clone(), j.geometry, j.seed, j.upscale, j.output)
+            (
+                j.prompt.clone(),
+                j.geometry,
+                j.seed,
+                j.upscale,
+                j.output,
+                j.decoder,
+            )
         }) else {
             continue;
         };
@@ -821,6 +902,10 @@ pub fn engine<B: Backend>(
                 ffn_chunk: usize::MAX,
                 tae_chunk: s.tae_chunk,
                 attention: s.attention,
+                // Per-request decoder pick; None = the primary. The
+                // HTTP layer already validated it against the resident
+                // decoders, and generate_with errors clearly if not.
+                decoder,
             };
             if output == OutputKind::Latents {
                 // Primary tiny output: denoise only, no TAEHV decode, no
@@ -965,7 +1050,40 @@ fn cors_for(req: &tiny_http::Request, allow: Option<&str>) -> Vec<tiny_http::Hea
     }
 }
 
-fn parse_request(body: &str, s: &Settings) -> Result<(String, Geometry, u64, usize), String> {
+/// The optional `"decoder"` pick, validated against the decoders this
+/// engine actually has resident. Aliases (`tiny` / `stock`) parse the
+/// same as the CLI's `--decoder`. `None` = the primary decoder.
+fn parse_decoder_pick(v: &Value, s: &Settings) -> Result<Option<DecoderKind>, String> {
+    let Some(d) = v.get("decoder") else {
+        return Ok(None);
+    };
+    let name = d
+        .as_str()
+        .ok_or("`decoder` must be a string: \"taehv\" or \"vae\".")?;
+    let kind = DecoderKind::parse(name).ok_or_else(|| {
+        format!(
+            "Unknown decoder \"{name}\": use \"taehv\" (alias \"tiny\") or \"vae\" (alias \"stock\")."
+        )
+    })?;
+    let available = s.decoders();
+    if !available.contains(&kind) {
+        return Err(format!(
+            "This engine has no {} decoder (available: {}). Restart it with the              other decoder's weights to offer it: --vae <model-dir>/vae for the stock              VAE (fetch: `fastwan weights fetch -v fastwan --dir <dir>`, then              --vae <dir>/fastwan21-1.3b/vae), --tae <taew2_1.safetensors> for TAEHV.",
+            kind.name(),
+            available
+                .iter()
+                .map(|d| d.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(Some(kind))
+}
+
+fn parse_request(
+    body: &str,
+    s: &Settings,
+) -> Result<(String, Geometry, u64, usize, Option<DecoderKind>), String> {
     let v: Value = serde_json::from_str(body).map_err(|e| format!("body is not JSON: {e}"))?;
     let prompt = v["prompt"].as_str().unwrap_or("").trim().to_string();
     if prompt.is_empty() {
@@ -1019,18 +1137,25 @@ fn parse_request(body: &str, s: &Settings) -> Result<(String, Geometry, u64, usi
             .map(|d| d.as_nanos() as u64 % 1_000_000_000)
             .unwrap_or(7)
     });
-    Ok((prompt, g, seed, upscale))
+    let decoder = parse_decoder_pick(&v, s)?;
+    Ok((prompt, g, seed, upscale, decoder))
 }
 
 /// The latents request is the video request without the upscaler: the
 /// same prompt validation (trim, 2000 chars, geometry limits) and the
-/// same seed default. A latents job never upscales.
-fn parse_latents_request(body: &str, s: &Settings) -> Result<(String, Geometry, u64), String> {
-    let (prompt, g, seed, upscale) = parse_request(body, s)?;
+/// same seed default. A latents job never upscales. A `decoder` pick
+/// is validated the same way (so a client learns here, not at decode
+/// time, that this engine lacks that decoder) even though latents
+/// themselves are decoder-independent.
+fn parse_latents_request(
+    body: &str,
+    s: &Settings,
+) -> Result<(String, Geometry, u64, Option<DecoderKind>), String> {
+    let (prompt, g, seed, upscale, decoder) = parse_request(body, s)?;
     if upscale != 0 {
         return Err("A latents job has no upscaler: drop `upscale` (decode the latent, then upscale the video).".into());
     }
-    Ok((prompt, g, seed))
+    Ok((prompt, g, seed, decoder))
 }
 
 /// One warm-up prompt: the same shape validation as generate (trim,
@@ -1116,6 +1241,7 @@ fn enqueue(
     seed: u64,
     upscale: usize,
     output: OutputKind,
+    decoder: Option<DecoderKind>,
 ) -> Result<u64, String> {
     let mut jobs = shared.jobs.lock().unwrap();
     if jobs
@@ -1153,6 +1279,7 @@ fn enqueue(
         upscale,
         upscale_s: 0.0,
         output,
+        decoder,
         latents: None,
         latent_geometry: None,
         cache: String::new(),
@@ -1205,6 +1332,11 @@ pub fn serve(
             // warm-up has run; `warmup_prompts` lists its per-prompt
             // results (see `WarmResult`).
             "encoder_warm": false, "warmup_prompts": [],
+            // Primary decoder + every decoder this engine will offer
+            // (known from the weights found at startup; the engine
+            // re-stamps both from the loaded pipeline when ready).
+            "decoder": s.decoder.name(),
+            "decoders": s.decoders().iter().map(|d| d.name()).collect::<Vec<_>>(),
         })),
         next: Mutex::new(1),
     });
@@ -1328,7 +1460,7 @@ pub fn serve(
                 });
                 match parsed {
                     Err(e) => respond_json(req, 400, &json!({"error": e}), &cors),
-                    Ok((prompt, geometry, seed, upscale)) => {
+                    Ok((prompt, geometry, seed, upscale, decoder)) => {
                         match enqueue(
                             &shared,
                             &tx,
@@ -1337,6 +1469,7 @@ pub fn serve(
                             seed,
                             upscale,
                             OutputKind::Video,
+                            decoder,
                         ) {
                             Err(e) => respond_json(req, 429, &json!({"error": e}), &cors),
                             Ok(id) => {
@@ -1394,9 +1527,17 @@ pub fn serve(
                 });
                 match parsed {
                     Err(e) => respond_json(req, 400, &json!({"error": e}), &cors),
-                    Ok((prompt, geometry, seed)) => {
-                        match enqueue(&shared, &tx, prompt, geometry, seed, 0, OutputKind::Latents)
-                        {
+                    Ok((prompt, geometry, seed, decoder)) => {
+                        match enqueue(
+                            &shared,
+                            &tx,
+                            prompt,
+                            geometry,
+                            seed,
+                            0,
+                            OutputKind::Latents,
+                            decoder,
+                        ) {
                             Err(e) => respond_json(req, 429, &json!({"error": e}), &cors),
                             Ok(id) => respond_json(
                                 req,
@@ -1510,6 +1651,7 @@ pub fn serve(
                         0,
                         0,
                         OutputKind::Warm,
+                        None,
                     ) {
                         Err(e) => {
                             enqueue_err = Some(e);
@@ -1684,7 +1826,24 @@ mod tests {
             embed_cache: None,
             text_quant: TextQuant::Q8,
             warm: Warm::Auto,
+            decoder: DecoderKind::Taehv,
         }
+    }
+
+    /// A real engine with both decoders' weights, vae primary.
+    fn test_settings_both_decoders() -> Settings {
+        let mut s = test_settings();
+        s.tiny = false;
+        s.max_pixels = 832 * 480;
+        s.max_frames = 81;
+        s.decoder = DecoderKind::Vae;
+        s.weights = Weights::Real {
+            transformer: "transformer".into(),
+            tae: Some("taew2_1.safetensors".into()),
+            vae: Some("vae".into()),
+            text: TextSource::Gallery("gallery".into()),
+        };
+        s
     }
 
     fn test_shared() -> Arc<Shared> {
@@ -1736,7 +1895,7 @@ mod tests {
     #[test]
     fn parse_latents_valid() {
         let s = test_settings();
-        let (prompt, g, seed) = parse_latents_request(
+        let (prompt, g, seed, decoder) = parse_latents_request(
             r#"{"prompt": "a red fox", "width": 480, "height": 272, "frames": 33, "seed": 7}"#,
             &s,
         )
@@ -1744,6 +1903,7 @@ mod tests {
         assert_eq!(prompt, "a red fox");
         assert_eq!((g.width, g.height, g.frames), (480, 272, 33));
         assert_eq!(seed, 7);
+        assert_eq!(decoder, None);
     }
 
     #[test]
@@ -1751,7 +1911,7 @@ mod tests {
         // Regression: a bare {"prompt", "seed"} request hit the 832×480
         // default and was rejected by the tiny pixel cap on the GPU box.
         let s = test_settings();
-        let (_prompt, g, seed) =
+        let (_prompt, g, seed, _decoder) =
             parse_latents_request(r#"{"prompt": "a red fox", "seed": 7}"#, &s).unwrap();
         assert_eq!((g.width, g.height, g.frames), (480, 272, 33));
         assert_eq!(seed, 7);
@@ -1790,10 +1950,12 @@ mod tests {
             7,
             0,
             OutputKind::Latents,
+            Some(DecoderKind::Vae),
         )
         .unwrap();
         let v = shared.with(id, |j| j.status()).unwrap();
         assert_eq!(v["output"], "latents");
+        assert_eq!(v["decoder"], "vae");
         assert_eq!(v["cache"], "");
         assert!(v["latent"].is_null());
         // Once the engine stores the latent, the status carries its shape.
@@ -1845,7 +2007,17 @@ mod tests {
         let shared = test_shared();
         let (tx, _rx) = mpsc::channel::<u64>();
         let g = fastwan_core::tiny::tiny_geometry();
-        let id = enqueue(&shared, &tx, "a red fox".into(), g, 0, 0, OutputKind::Warm).unwrap();
+        let id = enqueue(
+            &shared,
+            &tx,
+            "a red fox".into(),
+            g,
+            0,
+            0,
+            OutputKind::Warm,
+            None,
+        )
+        .unwrap();
         let v = shared.with(id, |j| j.status()).unwrap();
         assert_eq!(v["output"], "warm");
         assert_eq!(v["stage"], "queued");
@@ -1861,9 +2033,69 @@ mod tests {
             frames: 33,
         };
         for _ in 0..3 {
-            enqueue(&shared, &tx, "a red fox".into(), g, 7, 0, OutputKind::Video).unwrap();
+            enqueue(
+                &shared,
+                &tx,
+                "a red fox".into(),
+                g,
+                7,
+                0,
+                OutputKind::Video,
+                None,
+            )
+            .unwrap();
         }
-        assert!(enqueue(&shared, &tx, "a red fox".into(), g, 7, 0, OutputKind::Video).is_err());
+        assert!(
+            enqueue(
+                &shared,
+                &tx,
+                "a red fox".into(),
+                g,
+                7,
+                0,
+                OutputKind::Video,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn decoders_primary_first_and_synthetic_taehv_only() {
+        // Synthetic: TAEHV only, whatever the primary says.
+        assert_eq!(test_settings().decoders(), vec![DecoderKind::Taehv]);
+        // Both weights, vae primary: vae first, taehv as the alt.
+        assert_eq!(
+            test_settings_both_decoders().decoders(),
+            vec![DecoderKind::Vae, DecoderKind::Taehv]
+        );
+    }
+
+    #[test]
+    fn parse_decoder_pick_aliases_and_availability() {
+        // Both resident: canonical names and aliases all parse.
+        let s = test_settings_both_decoders();
+        for (body, want) in [
+            (r#"{"prompt": "x", "decoder": "taehv"}"#, DecoderKind::Taehv),
+            (r#"{"prompt": "x", "decoder": "tiny"}"#, DecoderKind::Taehv),
+            (r#"{"prompt": "x", "decoder": "vae"}"#, DecoderKind::Vae),
+            (r#"{"prompt": "x", "decoder": "stock"}"#, DecoderKind::Vae),
+        ] {
+            let (_p, _g, _seed, _up, decoder) = parse_request(body, &s).unwrap();
+            assert_eq!(decoder, Some(want), "{body}");
+        }
+        // Absent = primary (None here; the engine resolves it).
+        let (_p, _g, _seed, _up, decoder) = parse_request(r#"{"prompt": "x"}"#, &s).unwrap();
+        assert_eq!(decoder, None);
+        // Unknown name and non-string are loud 400s.
+        assert!(parse_request(r#"{"prompt": "x", "decoder": "tae"}"#, &s).is_err());
+        assert!(parse_request(r#"{"prompt": "x", "decoder": 7}"#, &s).is_err());
+        // Synthetic engine: vae is not resident, so the pick is refused
+        // (generate and latents alike); taehv/tiny still work.
+        let s = test_settings();
+        assert!(parse_request(r#"{"prompt": "x", "decoder": "vae"}"#, &s).is_err());
+        assert!(parse_latents_request(r#"{"prompt": "x", "decoder": "stock"}"#, &s).is_err());
+        assert!(parse_request(r#"{"prompt": "x", "decoder": "tiny"}"#, &s).is_ok());
     }
 
     /// The page decides "served by the engine" from this marker, which the

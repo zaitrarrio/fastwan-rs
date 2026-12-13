@@ -9,10 +9,11 @@ use crate::{
     dit::WanDit,
     pipeline::{Options, Pipeline, Timings},
     taehv::TaeHv,
+    vae::WanVae,
 };
 use fastwan_core::{
     backend::{Act, Backend, ConvEpilogue, ConvShape, NormKind, rgba8_bytes},
-    config::{TaeConfig, WanConfig},
+    config::{TaeConfig, VaeConfig, WanConfig},
     geometry::Geometry,
     quant::WeightQuant,
     rng::Rng,
@@ -182,6 +183,7 @@ pub fn run_all<B: Backend>(be: &B, tol: f32) -> Vec<CheckResult> {
     ops(&mut p, &mut rng);
     vsa_real(&mut p, &mut rng);
     model(&mut p);
+    vae_model(&mut p);
     upscaler(&mut p);
     causal(&mut p);
     causal_memrope(&mut p);
@@ -719,6 +721,42 @@ fn ops<B: Backend>(p: &mut Pair<'_, B>, rng: &mut Rng) {
         }
     }
 
+    // Stock-VAE ops: channel RMS norm (+SiLU), transpose, wide attention.
+    {
+        let mut r = Rng::new(78);
+        let (frames, c, plane) = (3, 24, 35);
+        let x = r.normal(frames * c * plane);
+        let gamma: Vec<f32> = r.normal(c).iter().map(|v| 1.0 + 0.1 * v).collect();
+        for silu in [false, true] {
+            let (gx, gg) = (be.upload(&x), be.upload(&gamma));
+            be.channel_rms(&gx, frames, c, plane, &gg, silu);
+            let (cx, cg) = (cpu.upload(&x), cpu.upload(&gamma));
+            cpu.channel_rms(&cx, frames, c, plane, &cg, silu);
+            let (g, cc) = (p.dl(gx), cpu.download(&cx));
+            p.record(format!("channel_rms silu={silu}"), g, cc);
+        }
+        let (rows, cols) = (37, 53);
+        let x = r.normal(rows * cols);
+        let gx = be.upload(&x);
+        let go = be.alloc(rows * cols);
+        be.transpose(&gx, rows, cols, &go);
+        let cx = cpu.upload(&x);
+        let co = cpu.alloc(rows * cols);
+        cpu.transpose(&cx, rows, cols, &co);
+        let (g, cc) = (p.dl(go), cpu.download(&co));
+        p.record("transpose 37x53", g, cc);
+        let (sq, sk, d) = (29, 41, 160);
+        let (q, k, v) = (r.normal(sq * d), r.normal(sk * d), r.normal(sk * d));
+        let (gq, gk, gv) = (be.upload(&q), be.upload(&k), be.upload(&v));
+        let go = be.alloc(sq * d);
+        be.attention_wide(&gq, &gk, &gv, sq, sk, d, &go);
+        let (cq, ck, cv) = (cpu.upload(&q), cpu.upload(&k), cpu.upload(&v));
+        let co = cpu.alloc(sq * d);
+        cpu.attention_wide(&cq, &ck, &cv, sq, sk, d, &co);
+        let (g, cc) = (p.dl(go), cpu.download(&co));
+        p.record("attention_wide 29x41 d160", g, cc);
+    }
+
     // MemRoPE cache ops: rope_heads between strided head layouts, kv_ema
     // (initialising and blending) on a [heads, rows, d] cache.
     {
@@ -975,15 +1013,18 @@ fn model<B: Backend>(p: &mut Pair<'_, B>) {
         ffn_chunk: 7,
         tae_chunk: 2,
         attention: Some(crate::dit::Attention::Dense),
+        decoder: None,
     };
     let gp = Pipeline {
         dit: WanDit::load(be, cfg.clone(), &src).unwrap(),
-        tae: TaeHv::load(be, tae.clone(), &src).unwrap(),
+        decoder: crate::pipeline::Decoder::Tae(TaeHv::load(be, tae.clone(), &src).unwrap()),
+        alt_decoder: None,
         schedule: DmdSchedule::fastwan_1_3b(),
     };
     let cp = Pipeline {
         dit: WanDit::load(cpu, cfg, &src).unwrap(),
-        tae: TaeHv::load(cpu, tae, &src).unwrap(),
+        decoder: crate::pipeline::Decoder::Tae(TaeHv::load(cpu, tae, &src).unwrap()),
+        alt_decoder: None,
         schedule: DmdSchedule::fastwan_1_3b(),
     };
     let (mut t1, mut t2) = (Timings::default(), Timings::default());
@@ -993,7 +1034,7 @@ fn model<B: Backend>(p: &mut Pair<'_, B>) {
     // Decode the *same* latent on both (float frames, not 8-bit: a one-level
     // rounding flip is not an error), so decoder error is not compounded.
     let (lt, lh, lw) = g.latent();
-    let ch = gp.tae.cfg.latent_channels;
+    let ch = gp.tae().unwrap().cfg.latent_channels;
     let plane = lh * lw;
     let mut z = Vec::with_capacity(cl.len());
     for f in 0..lt {
@@ -1002,14 +1043,34 @@ fn model<B: Backend>(p: &mut Pair<'_, B>) {
         }
     }
     let gf = gp
-        .tae
-        .decode_chunk(be, &mut gp.tae.state(), &z, lt, lh, lw)
+        .tae()
+        .unwrap()
+        .decode_chunk(be, &mut gp.tae().unwrap().state(), &z, lt, lh, lw)
         .data;
     let cf = cp
-        .tae
-        .decode_chunk(cpu, &mut cp.tae.state(), &z, lt, lh, lw)
+        .tae()
+        .unwrap()
+        .decode_chunk(cpu, &mut cp.tae().unwrap().state(), &z, lt, lh, lw)
         .data;
     p.record("tiny TAEHV decode (frames)", gf, cf);
+}
+
+/// The tiny stock VAE (same topology, base_dim 8) decodes the same latent
+/// on both backends.
+fn vae_model<B: Backend>(p: &mut Pair<'_, B>) {
+    let be = p.be;
+    let cpu = Cpu;
+    let src = Synthetic { seed: 6 };
+    let cfg = VaeConfig::tiny();
+    let gv = WanVae::load_cfg(be, cfg.clone(), &src).unwrap();
+    let cv = WanVae::load_cfg(&cpu, cfg.clone(), &src).unwrap();
+    let (t, h, w) = (3, 4, 5);
+    let z = Rng::new(10).normal(t * cfg.latent_channels * h * w);
+    let (gout, gf) = gv.decode(be, &be.upload(&z), t, h, w);
+    let (cout, cf) = cv.decode(&cpu, &cpu.upload(&z), t, h, w);
+    assert_eq!(gf, cf);
+    let (g, c) = (p.dl(gout), cpu.download(&cout));
+    p.record("tiny stock VAE decode (frames)", g, c);
 }
 
 /// The tiny DiT's block linears with every module name an adapter may use:
@@ -1134,12 +1195,14 @@ fn model_lora<B: Backend>(p: &mut Pair<'_, B>) {
         ffn_chunk: 7,
         tae_chunk: 2,
         attention: Some(crate::dit::Attention::Dense),
+        decoder: None,
     };
     let tae = TaeConfig::tiny();
     let run = |dit: WanDit<Cpu>| {
         let pl = Pipeline {
             dit,
-            tae: TaeHv::load(cpu, tae.clone(), &src).unwrap(),
+            decoder: crate::pipeline::Decoder::Tae(TaeHv::load(cpu, tae.clone(), &src).unwrap()),
+            alt_decoder: None,
             schedule: DmdSchedule::fastwan_1_3b(),
         };
         pl.denoise(cpu, &embeds, &opt, &mut Timings::default())
@@ -1154,7 +1217,8 @@ fn model_lora<B: Backend>(p: &mut Pair<'_, B>) {
             tiny_adapters(&cfg),
         )
         .unwrap(),
-        tae: TaeHv::load(be, tae.clone(), &src).unwrap(),
+        decoder: crate::pipeline::Decoder::Tae(TaeHv::load(be, tae.clone(), &src).unwrap()),
+        alt_decoder: None,
         schedule: DmdSchedule::fastwan_1_3b(),
     };
     let got = gp
@@ -1455,16 +1519,19 @@ fn model_vsa<B: Backend>(p: &mut Pair<'_, B>, quant: WeightQuant) {
         ffn_chunk: usize::MAX,
         tae_chunk: 2,
         attention: Some(crate::dit::Attention::Vsa { sparsity: 0.5 }),
+        decoder: None,
     };
     let mk = |_: &WanConfig| DmdSchedule::fastwan_1_3b();
     let gp = Pipeline {
         dit: WanDit::load_with(be, cfg.clone(), &src, quant).unwrap(),
-        tae: TaeHv::load(be, TaeConfig::tiny(), &src).unwrap(),
+        decoder: crate::pipeline::Decoder::Tae(TaeHv::load(be, TaeConfig::tiny(), &src).unwrap()),
+        alt_decoder: None,
         schedule: mk(&cfg),
     };
     let cp = Pipeline {
         dit: WanDit::load_with(cpu, cfg.clone(), &src, quant).unwrap(),
-        tae: TaeHv::load(cpu, TaeConfig::tiny(), &src).unwrap(),
+        decoder: crate::pipeline::Decoder::Tae(TaeHv::load(cpu, TaeConfig::tiny(), &src).unwrap()),
+        alt_decoder: None,
         schedule: mk(&cfg),
     };
     let (mut t1, mut t2) = (Timings::default(), Timings::default());
@@ -1518,7 +1585,10 @@ mod tests {
         let cfg = WanConfig::tiny();
         let pipe = Pipeline {
             dit: WanDit::load(&cpu, cfg.clone(), &src).unwrap(),
-            tae: TaeHv::load(&cpu, TaeConfig::tiny(), &src).unwrap(),
+            decoder: crate::pipeline::Decoder::Tae(
+                TaeHv::load(&cpu, TaeConfig::tiny(), &src).unwrap(),
+            ),
+            alt_decoder: None,
             schedule: DmdSchedule::fastwan_1_3b(),
         };
         let g = Geometry {
@@ -1527,12 +1597,12 @@ mod tests {
             frames: 17,
         };
         let (lt, lh, lw) = g.latent();
-        let c = pipe.tae.cfg.latent_channels;
+        let c = pipe.tae().unwrap().cfg.latent_channels;
         let latent = Rng::new(4).normal(c * lt * lh * lw);
         let mut t = Timings::default();
         let video = pipe.decode(&cpu, &latent, &g, 2, &mut t);
         // Reference: decode_chunk per chunk, then the old f32 → u8 loop.
-        let mut st = pipe.tae.state();
+        let mut st = pipe.tae().unwrap().state();
         let mut want = Vec::new();
         let plane = lh * lw;
         for f0 in (0..lt).step_by(2) {
@@ -1543,7 +1613,10 @@ mod tests {
                     z.extend_from_slice(&latent[(ch * lt + f) * plane..][..plane]);
                 }
             }
-            let fr = pipe.tae.decode_chunk(&cpu, &mut st, &z, nfr, lh, lw);
+            let fr = pipe
+                .tae()
+                .unwrap()
+                .decode_chunk(&cpu, &mut st, &z, nfr, lh, lw);
             let px = fr.width * fr.height;
             for f in 0..fr.frames {
                 for i in 0..px {

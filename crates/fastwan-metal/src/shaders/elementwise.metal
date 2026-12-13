@@ -4,6 +4,8 @@
 //   op 2 tanh_clamp:    x = tanh(x / s0) * s0
 //   op 3 patchify:      x[tok, f] = y[latent]       (gather)
 //   op 4 unpatchify:    x[latent] = y[tok, f]       (gather)
+//   op 6 channel_rms:   x[frames,dim,hh] normed over dim per position, aux=gamma, gate=silu
+//   op 7 transpose:     x[col,dim] = y[row,col], dim=cols, hh=rows
 //   op 5 add_act:       x[c + i] = act(x[c + i] + y[t + i])   (act: gelu when gate != 0)
 struct P { uint n; uint op; uint dim; uint gate; uint has_aux; uint c; uint t; uint hh; uint ww; uint pp; float s0; float s1; };
 
@@ -24,6 +26,22 @@ kernel void FN(constant P& p [[buffer(0)]],
         else { x[i] = x0; }
     } else if (p.op == 2u) {
         x[i] = tanh_safe(x[i] / p.s0) * p.s0;
+    } else if (p.op == 6u) {
+        uint f = i / p.hh;
+        uint pos = i % p.hh;
+        uint base = f * p.dim * p.hh + pos;
+        float ss = 0.0f;
+        for (uint ch = 0u; ch < p.dim; ch++) { float v = x[base + ch * p.hh]; ss += v * v; }
+        float inv = sqrt(float(p.dim)) / max(sqrt(ss), 1e-12f);
+        for (uint ch = 0u; ch < p.dim; ch++) {
+            float v = x[base + ch * p.hh] * inv * aux[ch];
+            if (p.gate != 0u) { v = v / (1.0f + exp(-v)); }
+            x[base + ch * p.hh] = v;
+        }
+    } else if (p.op == 7u) {
+        uint r = i / p.dim;
+        uint c = i % p.dim;
+        x[c * p.hh + r] = y[i];
     } else if (p.op == 3u) {
         // i = tok*F + f, f = c'*p^2 + kh*p + kw
         uint f = p.c * p.pp * p.pp;

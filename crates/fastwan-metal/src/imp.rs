@@ -1182,4 +1182,54 @@ impl Backend for Metal {
     fn tanh_clamp(&self, x: &MBuf, n: usize, s: f32) {
         self.elementwise(2, x, None, None, n, [0; 8], [s, 0.0]);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn channel_rms(
+        &self,
+        x: &MBuf,
+        frames: usize,
+        c: usize,
+        plane: usize,
+        gamma: &MBuf,
+        silu: bool,
+    ) {
+        let extra = [c as u32, silu as u32, 0, 0, 0, plane as u32, 0, 0];
+        self.elementwise(6, x, None, Some(gamma), frames * plane, extra, [0.0, 0.0]);
+    }
+
+    fn transpose(&self, x: &MBuf, rows: usize, cols: usize, out: &MBuf) {
+        let extra = [cols as u32, 0, 0, 0, 0, rows as u32, 0, 0];
+        self.elementwise(7, out, Some(x), None, rows * cols, extra, [0.0, 0.0]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_wide(
+        &self,
+        q: &MBuf,
+        k: &MBuf,
+        v: &MBuf,
+        sq: usize,
+        sk: usize,
+        d: usize,
+        out: &MBuf,
+    ) {
+        assert!(d <= 384, "attention_wide kernel supports d <= 384");
+        let p = [
+            sq as u32,
+            sk as u32,
+            d as u32,
+            (1.0 / (d as f32).sqrt()).to_bits(),
+        ];
+        self.dispatch(
+            "attention_wide",
+            &p,
+            &[q, k, v, out],
+            Self::grid(sq.div_ceil(64)),
+            metal::MTLSize {
+                width: 64,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
 }

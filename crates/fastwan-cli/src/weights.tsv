@@ -2,17 +2,21 @@
 # tree NAME HUB HUB_REV R2_REV GLOBS…: DIR/NAME/ holds the files; the Hub at
 # HUB_REV, or R2's fv-weights/weights/NAME/R2_REV/ through a presigned plan
 # (scripts/weights/plan.py). `-` = R2 only / Hub only.
+# Every variant fetches BOTH decoders: TAEHV (auxiliary/tae, the default
+# --decoder taehv) and the stock Wan VAE (fastwan21-1.3b's vae/, for
+# --decoder vae --vae DIR/fastwan21-1.3b/vae), so the decoder choice works
+# with whichever DiT variant was fetched.
 
 tree fastwan21-1.3b  FastVideo/FastWan2.1-T2V-1.3B-Diffusers  25e7ed7f41fd8ce2fdd108688c65e8caf0ce3aef  25e7ed7f41fd8ce2fdd108688c65e8caf0ce3aef  model_index.json transformer/* text_encoder/* tokenizer/* vae/*
-note fastwan21-1.3b  FastWan 2.1 1.3B (Diffusers): --transformer DIR/fastwan21-1.3b/transformer, --text-encoder DIR/fastwan21-1.3b/text_encoder, --tokenizer DIR/fastwan21-1.3b/tokenizer.
+note fastwan21-1.3b  FastWan 2.1 1.3B (Diffusers): --transformer DIR/fastwan21-1.3b/transformer, --text-encoder DIR/fastwan21-1.3b/text_encoder, --tokenizer DIR/fastwan21-1.3b/tokenizer, stock VAE --decoder vae --vae DIR/fastwan21-1.3b/vae (serve --model-dir DIR/fastwan21-1.3b finds vae/ itself).
 tree fastwan21-1.3b-quant  -  -  25e7ed7f41fd8ce2fdd108688c65e8caf0ce3aef  *.safetensors
 note fastwan21-1.3b-quant  `fastwan quantize` of its DiT (R2 only): int8, int4-hqq-g64, int4-hqq-g64-ffn.
 tree auxiliary/tae  -  -  eu-20261011  taew2_1.safetensors taew2_2.safetensors
-note auxiliary/tae  TAEHV decoders (R2 only): --tae DIR/auxiliary/tae/taew2_1.safetensors.
+note auxiliary/tae  TAEHV decoders (R2 only), the default decoder: --decoder taehv --tae DIR/auxiliary/tae/taew2_1.safetensors.
 tree self-forcing-dmd  -  -  f16  self-forcing-1.3b-f16.safetensors
-note self-forcing-dmd  Self-Forcing DMD 1.3B for --causal (R2 only, Apache-2.0; also public as v1/self-forcing-1.3b-f16.safetensors).
+note self-forcing-dmd  Self-Forcing DMD 1.3B for --causal (R2 only, Apache-2.0; also public as v1/self-forcing-1.3b-f16.safetensors). Causal decodes with TAEHV only.
 
-variant fastwan        fastwan21-1.3b:transformer,text_encoder,tokenizer auxiliary/tae:taew2_1.safetensors
-variant fastwan-int8   fastwan21-1.3b:text_encoder,tokenizer fastwan21-1.3b-quant:fastwan-1.3b-int8.safetensors auxiliary/tae:taew2_1.safetensors
-variant fastwan-int4   fastwan21-1.3b:text_encoder,tokenizer fastwan21-1.3b-quant:fastwan-1.3b-int4-hqq-g64-ffn.safetensors auxiliary/tae:taew2_1.safetensors
-variant self-forcing   fastwan21-1.3b:text_encoder,tokenizer self-forcing-dmd auxiliary/tae:taew2_1.safetensors
+variant fastwan        fastwan21-1.3b:transformer,text_encoder,tokenizer,vae auxiliary/tae:taew2_1.safetensors
+variant fastwan-int8   fastwan21-1.3b:text_encoder,tokenizer,vae fastwan21-1.3b-quant:fastwan-1.3b-int8.safetensors auxiliary/tae:taew2_1.safetensors
+variant fastwan-int4   fastwan21-1.3b:text_encoder,tokenizer,vae fastwan21-1.3b-quant:fastwan-1.3b-int4-hqq-g64-ffn.safetensors auxiliary/tae:taew2_1.safetensors
+variant self-forcing   fastwan21-1.3b:text_encoder,tokenizer,vae self-forcing-dmd auxiliary/tae:taew2_1.safetensors

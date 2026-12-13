@@ -8,13 +8,14 @@ use fastwan_core::{
     geometry::Geometry,
     plan::{Device, plan},
     schedule::DmdSchedule,
-    weights::{SafetensorsDir, Synthetic, missing, tae_manifest, wan_manifest},
+    weights::{SafetensorsDir, Synthetic, missing, tae_manifest, vae_manifest, wan_manifest},
 };
 use fastwan_model::{
     Video,
     dit::WanDit,
-    pipeline::{Options, Pipeline},
+    pipeline::{Decoder, DecoderKind, Options, Pipeline},
     taehv::TaeHv,
+    vae::WanVae,
 };
 use std::path::{Path, PathBuf};
 
@@ -107,6 +108,116 @@ impl AttnArgs {
     }
 }
 
+/// Which decoder turns latents into frames. `taehv` (the tiny TAEHV,
+/// alias `tiny`) is the default everywhere — no behaviour change unless
+/// asked. `vae` (alias `stock`) is the stock Wan 2.1 VAE: marginally
+/// crisper, ~10× slower to decode (0.64 s vs 0.06 s per 33-frame clip
+/// on an RTX 4090, 2026-12-13) and ~508 MB of weights vs TAEHV's 23 MB.
+/// Both decode the same 16-channel latents, so the choice composes
+/// with every DiT weight variant (native / int8 / int4 / sim3).
+#[derive(clap::Args, Clone)]
+struct DecoderArgs {
+    /// Decoder: `taehv` (tiny TAEHV, default; alias `tiny`) or `vae`
+    /// (stock Wan VAE; alias `stock`).
+    #[arg(long, value_parser = parse_decoder, default_value = "taehv")]
+    decoder: DecoderKind,
+    /// The stock Wan VAE: a `vae/` directory (`config.json` +
+    /// `diffusion_pytorch_model.safetensors`) or the safetensors file
+    /// itself. Required for `--decoder vae` on `generate` /
+    /// `decode-latents`; on `serve` it defaults to `<model-dir>/vae`
+    /// when that is present.
+    #[arg(long)]
+    vae: Option<PathBuf>,
+}
+
+fn parse_decoder(s: &str) -> std::result::Result<DecoderKind, String> {
+    DecoderKind::parse(s).ok_or_else(|| {
+        format!("unknown decoder `{s}`: use taehv (alias tiny) or vae (alias stock)")
+    })
+}
+
+/// The `--tae` path a taehv decode needs, or a loud error naming the fix.
+fn require_tae<'a>(tae: Option<&'a Path>, what: &str) -> Result<&'a Path> {
+    tae.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{what} --decoder taehv (the default) needs --tae <taew2_1.safetensors> \
+             (fetch it with `fastwan weights fetch -v fastwan --dir <dir>`, then \
+             --tae <dir>/auxiliary/tae/taew2_1.safetensors; or decode with the stock \
+             VAE instead: --decoder vae --vae <model-dir>/vae)"
+        )
+    })
+}
+
+/// The `--vae` path a stock-VAE decode needs, or a loud error naming the fix.
+fn require_vae<'a>(vae: Option<&'a Path>, what: &str) -> Result<&'a Path> {
+    vae.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{what} --decoder vae needs --vae <model-dir>/vae (the stock Wan VAE \
+             directory, or its diffusion_pytorch_model.safetensors; fetch it with \
+             `fastwan weights fetch -v fastwan --dir <dir>`, then \
+             --vae <dir>/fastwan21-1.3b/vae; or use the default --decoder taehv \
+             with --tae <taew2_1.safetensors>)"
+        )
+    })
+}
+
+/// Load the TAEHV decoder at `tae`, checking its manifest first.
+pub(crate) fn load_taehv<B: Backend>(be: &B, tae: &Path) -> Result<(TaeHv<B>, TaeConfig)> {
+    let tcfg = TaeConfig::from_file_name(&tae.to_string_lossy()).unwrap_or_else(TaeConfig::taew2_1);
+    let tsrc = SafetensorsDir::open(tae)?;
+    let miss = missing(&tsrc, &tae_manifest(&tcfg));
+    if !miss.is_empty() {
+        bail!(
+            "{} TAEHV tensors missing from {}, e.g. {:?}",
+            miss.len(),
+            tae.display(),
+            &miss[..miss.len().min(3)]
+        );
+    }
+    Ok((TaeHv::load(be, tcfg.clone(), &tsrc)?, tcfg))
+}
+
+/// Load the stock Wan VAE at `vae` (a `vae/` directory or its
+/// safetensors file), checking its manifest first.
+pub(crate) fn load_wan_vae<B: Backend>(be: &B, vae: &Path) -> Result<WanVae<B>> {
+    let vsrc = SafetensorsDir::open(vae).with_context(|| {
+        format!(
+            "open the stock Wan VAE at {} (want a vae/ directory or its \
+             diffusion_pytorch_model.safetensors; fetch it with \
+             `fastwan weights fetch -v fastwan --dir <dir>`, then --vae <dir>/fastwan21-1.3b/vae)",
+            vae.display()
+        )
+    })?;
+    let miss = missing(&vsrc, &vae_manifest());
+    if !miss.is_empty() {
+        bail!(
+            "{} stock-VAE tensors missing from {}, e.g. {:?} (want the vae/ directory \
+             of a Wan 2.1 Diffusers download; fetch it with \
+             `fastwan weights fetch -v fastwan --dir <dir>`, then --vae <dir>/fastwan21-1.3b/vae)",
+            miss.len(),
+            vae.display(),
+            &miss[..miss.len().min(3)]
+        );
+    }
+    Ok(WanVae::load(be, &vsrc)?)
+}
+
+/// Load the one decoder `kind` names from the paths given. The other
+/// path, when present, is ignored here — `serve` loads both itself so
+/// a request can pick per clip.
+pub(crate) fn load_decoder<B: Backend>(
+    be: &B,
+    kind: DecoderKind,
+    tae: Option<&Path>,
+    vae: Option<&Path>,
+    what: &str,
+) -> Result<Decoder<B>> {
+    Ok(match kind {
+        DecoderKind::Taehv => Decoder::Tae(load_taehv(be, require_tae(tae, what)?)?.0),
+        DecoderKind::Vae => Decoder::Vae(load_wan_vae(be, require_vae(vae, what)?)?),
+    })
+}
+
 #[derive(clap::Args, Clone)]
 struct Shape {
     #[arg(long, default_value_t = 832)]
@@ -184,12 +295,20 @@ enum Cmd {
         #[command(flatten)]
         attn: AttnArgs,
         /// A FastVideo/FastWan2.1-T2V-1.3B-Diffusers download (transformer/,
-        /// text_encoder/, tokenizer/); TAEHV is read from <dir>/taew2_1.safetensors
-        /// unless --tae says otherwise.
+        /// text_encoder/, tokenizer/, vae/); TAEHV is read from
+        /// <dir>/taew2_1.safetensors unless --tae says otherwise, and the
+        /// stock VAE from <dir>/vae when present unless --vae says otherwise.
+        /// When both decoders' weights are available both are loaded and a
+        /// request may pick per clip (`"decoder": "taehv" | "vae"`);
+        /// --decoder names the primary (the default for requests that
+        /// do not pick).
         #[arg(long, required_unless_present = "synthetic")]
         model_dir: Option<PathBuf>,
+        /// `taew2_1.safetensors` (default: <model-dir>/taew2_1.safetensors).
         #[arg(long)]
         tae: Option<PathBuf>,
+        #[command(flatten)]
+        decoder_args: DecoderArgs,
         /// The DiT checkpoint to load instead of <model-dir>/transformer, e.g. a
         /// `fastwan quantize` file.
         #[arg(long)]
@@ -289,9 +408,12 @@ enum Cmd {
         /// The checkpoint's `transformer/` directory (Diffusers safetensors).
         #[arg(long)]
         transformer: PathBuf,
-        /// `taew2_1.safetensors`.
+        /// `taew2_1.safetensors`. Required for `--decoder taehv` (the
+        /// default); not needed for `--decoder vae --vae <model-dir>/vae`.
         #[arg(long)]
-        tae: PathBuf,
+        tae: Option<PathBuf>,
+        #[command(flatten)]
+        decoder_args: DecoderArgs,
         /// safetensors holding `prompt_embeds` `[L, 4096]` (scripts/encode_prompt.py).
         #[arg(long, required_unless_present = "prompt")]
         embeds: Option<PathBuf>,
@@ -365,14 +487,18 @@ enum Cmd {
         profile: Profile,
     },
     /// Decode a latent file (`fastwan_core::latent`: the tiny server's
-    /// `/api/jobs/<id>/latents` output) to video with the TAEHV decoder
-    /// only — no DiT, no UMT5.
+    /// `/api/jobs/<id>/latents` output) to video with one decoder only
+    /// (TAEHV by default, or the stock Wan VAE with `--decoder vae`) —
+    /// no DiT, no UMT5.
     DecodeLatents {
         #[arg(long, value_enum, default_value_t = BackendKind::Auto)]
         backend: BackendKind,
-        /// `taew2_1.safetensors`.
+        /// `taew2_1.safetensors`. Required for `--decoder taehv` (the
+        /// default); not needed for `--decoder vae --vae <model-dir>/vae`.
         #[arg(long)]
-        tae: PathBuf,
+        tae: Option<PathBuf>,
+        #[command(flatten)]
+        decoder_args: DecoderArgs,
         /// Latent file (safetensors, `latents` `[16, T, H, W]` f32).
         #[arg(long)]
         latents: PathBuf,
@@ -580,6 +706,7 @@ fn main() -> Result<()> {
             backend,
             model_dir,
             tae,
+            decoder_args,
             transformer,
             gallery,
             synthetic,
@@ -627,6 +754,26 @@ fn main() -> Result<()> {
                     // Synthetic tiny is fine on its own; nothing to check.
                 }
             }
+            // Decoder choice: taehv is the default primary; the stock
+            // VAE is the other resident decoder when its weights are
+            // available, so a request can pick per clip. Tiny keeps
+            // TAEHV only — the stock VAE's ~508 MB of weights and
+            // decode peak are outside the 2 GiB profile.
+            let decoder = decoder_args.decoder;
+            if tiny && (decoder == DecoderKind::Vae || decoder_args.vae.is_some()) {
+                bail!(
+                    "serve --profile tiny decodes with TAEHV only: --decoder vae / --vae \
+                     would break the 2 GiB budget (stock VAE weights alone are ~508 MB). \
+                     Drop --profile tiny for the stock VAE, or drop --decoder vae / --vae"
+                );
+            }
+            if synthetic && (decoder == DecoderKind::Vae || decoder_args.vae.is_some()) {
+                bail!(
+                    "serve --synthetic has no stock VAE (its tiny random model decodes \
+                     with TAEHV only): drop --decoder vae / --vae, or serve real weights \
+                     with --model-dir <dir> --decoder vae --vae <dir>/vae"
+                );
+            }
             let weights = if synthetic {
                 serve::Weights::Synthetic { gallery }
             } else {
@@ -655,6 +802,37 @@ fn main() -> Result<()> {
                     }
                     _ => d.join("text_encoder"),
                 };
+                // Decoder weights: an explicit --tae / --vae is taken as
+                // given (a bad path fails loudly at load); otherwise
+                // --model-dir implies <dir>/taew2_1.safetensors and
+                // <dir>/vae, each only when actually present, so a
+                // download without vae/ still serves TAEHV-only exactly
+                // as before. The primary decoder's weights must exist:
+                // --decoder vae with no VAE anywhere is a startup error
+                // here, not a surprise on the first request.
+                let tae_path = tae.or_else(|| {
+                    let p = d.join("taew2_1.safetensors");
+                    p.is_file().then_some(p)
+                });
+                let vae_path = if tiny {
+                    None
+                } else {
+                    decoder_args.vae.or_else(|| {
+                        let p = d.join("vae");
+                        p.join("diffusion_pytorch_model.safetensors")
+                            .is_file()
+                            .then_some(p)
+                    })
+                };
+                match decoder {
+                    DecoderKind::Taehv if tae_path.is_none() => {
+                        require_tae(None, "serve")?;
+                    }
+                    DecoderKind::Vae if vae_path.is_none() => {
+                        require_vae(None, "serve")?;
+                    }
+                    _ => {}
+                }
                 serve::Weights::Real {
                     transformer: transformer.unwrap_or_else(|| d.join("transformer")),
                     text: match gallery {
@@ -664,7 +842,8 @@ fn main() -> Result<()> {
                             tokenizer: d.join("tokenizer").join("tokenizer.json"),
                         },
                     },
-                    tae: tae.unwrap_or_else(|| d.join("taew2_1.safetensors")),
+                    tae: tae_path,
+                    vae: vae_path,
                 }
             };
             let settings = serve::Settings {
@@ -689,6 +868,7 @@ fn main() -> Result<()> {
                 embed_cache,
                 text_quant: text_quant.unwrap_or(serve::TextQuant::Fp16),
                 warm,
+                decoder,
             };
             serve::serve(settings, move |s, shared, rx| {
                 with_backend!(backend, |be| serve::engine(be, s, shared, rx))
@@ -779,6 +959,7 @@ fn main() -> Result<()> {
             backend,
             transformer,
             tae,
+            decoder_args,
             embeds,
             prompt,
             text_encoder,
@@ -825,6 +1006,35 @@ fn main() -> Result<()> {
                 let b = fastwan_core::tiny::validate(&req).map_err(anyhow::Error::msg)?;
                 eprintln!("tiny profile:\n{b}");
             }
+            // Decoder choice, validated before any encode/load work:
+            // the chosen decoder's weights must be named, tiny stays
+            // TAEHV-only (2 GiB budget), and --causal streams blocks
+            // through TAEHV's stateful chunk decoder, so the stock VAE
+            // is refused there rather than silently swapped for TAEHV.
+            let decoder = decoder_args.decoder;
+            if tiny && (decoder == DecoderKind::Vae || decoder_args.vae.is_some()) {
+                bail!(
+                    "generate --profile tiny decodes with TAEHV only: --decoder vae / --vae \
+                     would break the 2 GiB budget (stock VAE weights alone are ~508 MB). \
+                     Drop --profile tiny for the stock VAE, or drop --decoder vae / --vae"
+                );
+            }
+            if causal && decoder == DecoderKind::Vae {
+                bail!(
+                    "--causal streams each block through TAEHV's stateful decoder as it \
+                     is generated; --decoder vae (stock Wan VAE) is not wired for the \
+                     causal rollout. Drop --causal to decode with the stock VAE, or use \
+                     --decoder taehv --tae <taew2_1.safetensors> for causal"
+                );
+            }
+            match decoder {
+                DecoderKind::Taehv => {
+                    require_tae(tae.as_deref(), "generate")?;
+                }
+                DecoderKind::Vae => {
+                    require_vae(decoder_args.vae.as_deref(), "generate")?;
+                }
+            }
             if prompt.is_some() && (text_encoder.is_none() || tokenizer.is_none()) {
                 bail!("--prompt needs --text-encoder <dir> and --tokenizer <tokenizer.json>");
             }
@@ -866,7 +1076,7 @@ fn main() -> Result<()> {
                     &be,
                     &g,
                     &transformer,
-                    &tae,
+                    tae.as_deref().expect("validated above: causal is TAEHV"),
                     &e,
                     seed,
                     &out,
@@ -880,7 +1090,9 @@ fn main() -> Result<()> {
                 &be,
                 &g,
                 &transformer,
-                &tae,
+                decoder,
+                tae.as_deref(),
+                decoder_args.vae.as_deref(),
                 &e,
                 seed,
                 &out,
@@ -897,11 +1109,18 @@ fn main() -> Result<()> {
         Cmd::DecodeLatents {
             backend,
             tae,
+            decoder_args,
             latents,
             out,
             tae_chunk,
         } => with_backend!(backend, |be| decode_latents(
-            &be, &tae, &latents, &out, tae_chunk
+            &be,
+            decoder_args.decoder,
+            tae.as_deref(),
+            decoder_args.vae.as_deref(),
+            &latents,
+            &out,
+            tae_chunk,
         )?),
         Cmd::TinyCheck {
             transformer,
@@ -970,9 +1189,13 @@ fn bench<B: Backend>(
     );
     let src = Synthetic { seed: 1 };
     let t0 = std::time::Instant::now();
+    // Bench stays synthetic TAEHV: it times the DMD steps (and the
+    // TAEHV decode) without a download; the stock VAE needs real
+    // weights and is timed through `generate --decoder vae`.
     let pipe = Pipeline {
         dit: WanDit::load_with(be, cfg.clone(), &src, quant)?,
-        tae: TaeHv::load(be, TaeConfig::taew2_1(), &src)?,
+        decoder: Decoder::Tae(TaeHv::load(be, TaeConfig::taew2_1(), &src)?),
+        alt_decoder: None,
         schedule: DmdSchedule::fastwan_1_3b(),
     };
     println!("load (synthetic) {:.2}s", t0.elapsed().as_secs_f64());
@@ -983,6 +1206,7 @@ fn bench<B: Backend>(
         ffn_chunk: usize::MAX,
         tae_chunk: 2,
         attention,
+        decoder: None,
     };
     let mut t = fastwan_model::Timings::default();
     be.profile_reset();
@@ -1022,7 +1246,9 @@ fn generate<B: Backend>(
     be: &B,
     g: &Geometry,
     transformer: &Path,
-    tae: &Path,
+    decoder: DecoderKind,
+    tae: Option<&Path>,
+    vae: Option<&Path>,
     e: &[f32],
     seed: u64,
     out: &Path,
@@ -1046,16 +1272,22 @@ fn generate<B: Backend>(
             cfg.ffn_dim
         );
     }
-    let tcfg = TaeConfig::from_file_name(&tae.to_string_lossy()).unwrap_or_else(TaeConfig::taew2_1);
-    if tcfg.latent_channels != cfg.out_channels {
-        bail!(
-            "{} decodes {}-channel latents; FastWan 2.1 makes {} (use taew2_1)",
-            tae.display(),
-            tcfg.latent_channels,
-            cfg.out_channels
-        );
+    // Both decoders read 16-channel latents; TAEHV's channel count
+    // comes from its file name (taew2_2 is a different latent space).
+    if decoder == DecoderKind::Taehv {
+        let tae = require_tae(tae, "generate")?;
+        let tcfg =
+            TaeConfig::from_file_name(&tae.to_string_lossy()).unwrap_or_else(TaeConfig::taew2_1);
+        if tcfg.latent_channels != cfg.out_channels {
+            bail!(
+                "{} decodes {}-channel latents; FastWan 2.1 makes {} (use taew2_1)",
+                tae.display(),
+                tcfg.latent_channels,
+                cfg.out_channels
+            );
+        }
     }
-    println!("{}", be.name());
+    println!("{} · decoder {}", be.name(), decoder.name());
     let t0 = std::time::Instant::now();
     let miss = missing(&wsrc, &wan_manifest(&cfg));
     if !miss.is_empty() {
@@ -1063,16 +1295,6 @@ fn generate<B: Backend>(
             "{} tensors missing from {}, e.g. {:?}",
             miss.len(),
             transformer.display(),
-            &miss[..miss.len().min(3)]
-        );
-    }
-    let tsrc = SafetensorsDir::open(tae)?;
-    let miss = missing(&tsrc, &tae_manifest(&tcfg));
-    if !miss.is_empty() {
-        bail!(
-            "{} tensors missing from {}, e.g. {:?}",
-            miss.len(),
-            tae.display(),
             &miss[..miss.len().min(3)]
         );
     }
@@ -1087,9 +1309,12 @@ fn generate<B: Backend>(
         );
         ads.push(a);
     }
+    // Only the chosen decoder is loaded: a one-shot generate has no
+    // per-request choice to serve (that is `serve`'s both-resident mode).
     let pipe = Pipeline {
         dit: WanDit::load_with_adapters(be, cfg.clone(), &wsrc, quant, ads)?,
-        tae: TaeHv::load(be, tcfg, &tsrc)?,
+        decoder: load_decoder(be, decoder, tae, vae, "generate")?,
+        alt_decoder: None,
         schedule: schedule.schedule(),
     };
     be.sync();
@@ -1111,6 +1336,7 @@ fn generate<B: Backend>(
         ffn_chunk: ffn_chunk.unwrap_or(usize::MAX),
         tae_chunk,
         attention,
+        decoder: Some(decoder),
     };
     let mut last = None;
     be.profile_reset();
@@ -1118,7 +1344,7 @@ fn generate<B: Backend>(
         let t0 = std::time::Instant::now();
         let (video, t) = pipe.generate(be, e, &opt)?;
         println!(
-            "run {run}: total {:.2}s  prompt {:.2}s  denoise {:.2}s ({:?})  decode {:.2}s",
+            "run {run}: total {:.2}s  prompt {:.2}s  denoise {:.2}s ({:?})  decode ({}) {:.2}s",
             t0.elapsed().as_secs_f64(),
             t.prompt_s,
             t.denoise_s(),
@@ -1126,6 +1352,7 @@ fn generate<B: Backend>(
                 .iter()
                 .map(|s| format!("{s:.2}"))
                 .collect::<Vec<_>>(),
+            decoder.name(),
             t.decode_s
         );
         last = Some(video);
@@ -1397,43 +1624,51 @@ fn write_y4m(path: &Path, v: &Video, fps: u32) -> Result<()> {
     Ok(())
 }
 
-/// Decode a latent file with the TAEHV decoder only (no DiT, no UMT5).
+/// Decode a latent file with one decoder only (no DiT, no UMT5):
+/// TAEHV by default, the stock Wan VAE with `--decoder vae`. Both
+/// read the same 16-channel latents.
 fn decode_latents<B: Backend>(
     be: &B,
-    tae: &Path,
+    decoder: DecoderKind,
+    tae: Option<&Path>,
+    vae: Option<&Path>,
     latents: &Path,
     out: &Path,
     tae_chunk: usize,
 ) -> Result<()> {
-    let tcfg = TaeConfig::from_file_name(&tae.to_string_lossy()).unwrap_or_else(TaeConfig::taew2_1);
     let file = fastwan_core::latent::read_file(latents)?;
-    if tcfg.latent_channels != WanConfig::fastwan_1_3b().in_channels {
-        bail!(
-            "{} decodes {}-channel latents; this latent file is {}-channel (use taew2_1)",
-            tae.display(),
-            tcfg.latent_channels,
-            WanConfig::fastwan_1_3b().in_channels
-        );
+    if decoder == DecoderKind::Taehv {
+        let tae = require_tae(tae, "decode-latents")?;
+        let tcfg =
+            TaeConfig::from_file_name(&tae.to_string_lossy()).unwrap_or_else(TaeConfig::taew2_1);
+        if tcfg.latent_channels != WanConfig::fastwan_1_3b().in_channels {
+            bail!(
+                "{} decodes {}-channel latents; this latent file is {}-channel (use taew2_1)",
+                tae.display(),
+                tcfg.latent_channels,
+                WanConfig::fastwan_1_3b().in_channels
+            );
+        }
     }
-    println!("{}", be.name());
-    let t0 = std::time::Instant::now();
-    let tsrc = SafetensorsDir::open(tae)?;
-    let miss = missing(&tsrc, &tae_manifest(&tcfg));
-    if !miss.is_empty() {
-        bail!(
-            "{} TAEHV tensors missing from {}, e.g. {:?}",
-            miss.len(),
-            tae.display(),
-            &miss[..miss.len().min(3)]
-        );
-    }
-    let tae = TaeHv::load(be, tcfg, &tsrc)?;
+    println!("{} · decoder {}", be.name(), decoder.name());
+    let dec = load_decoder(be, decoder, tae, vae, "decode-latents")?;
     let mut t = fastwan_model::Timings::default();
-    let video =
-        Pipeline::<B>::decode_only(be, &tae, &file.latent, &file.geometry, tae_chunk, &mut t);
+    let video = Pipeline::<B>::decode_only_decoder(
+        be,
+        &dec,
+        &file.latent,
+        &file.geometry,
+        tae_chunk,
+        &mut t,
+    );
     println!(
-        "decode (TAEHV) {:.3}s -> {} frames {}x{} (seed {})",
-        t.decode_s, video.frames, video.width, video.height, file.seed
+        "decode ({}) {:.3}s -> {} frames {}x{} (seed {})",
+        decoder.name(),
+        t.decode_s,
+        video.frames,
+        video.width,
+        video.height,
+        file.seed
     );
     write_y4m(out, &video, 16)?;
     println!(
@@ -1443,7 +1678,6 @@ fn decode_latents<B: Backend>(
         video.width,
         video.height
     );
-    let _ = t0;
     Ok(())
 }
 
@@ -1636,5 +1870,40 @@ mod weights_table {
                 "{v} has no weights entry"
             );
         }
+    }
+
+    /// Every variant also fetches the stock VAE (`vae/` from the
+    /// fastwan21-1.3b tree), so `--decoder vae` works whichever DiT
+    /// variant was fetched; TAEHV rides along as before.
+    #[test]
+    fn every_variant_fetches_both_decoders() {
+        let table = include_str!("weights.tsv");
+        for v in ["fastwan", "fastwan-int8", "fastwan-int4", "self-forcing"] {
+            let line = table
+                .lines()
+                .find(|l| l.starts_with("variant") && l.split_whitespace().nth(1) == Some(v))
+                .unwrap_or_else(|| panic!("{v} has no variant line"));
+            assert!(
+                line.contains("fastwan21-1.3b:") && line.contains(",vae"),
+                "{v} does not select the stock VAE: {line}"
+            );
+            assert!(
+                line.contains("auxiliary/tae:taew2_1.safetensors"),
+                "{v} does not select TAEHV: {line}"
+            );
+        }
+    }
+
+    /// `--decoder` accepts the canonical names and the tiny/stock
+    /// aliases, and refuses anything else.
+    #[test]
+    fn decoder_names_and_aliases() {
+        use super::{DecoderKind, parse_decoder};
+        assert_eq!(parse_decoder("taehv"), Ok(DecoderKind::Taehv));
+        assert_eq!(parse_decoder("tiny"), Ok(DecoderKind::Taehv));
+        assert_eq!(parse_decoder("vae"), Ok(DecoderKind::Vae));
+        assert_eq!(parse_decoder("stock"), Ok(DecoderKind::Vae));
+        assert!(parse_decoder("tae").is_err());
+        assert!(parse_decoder("").is_err());
     }
 }

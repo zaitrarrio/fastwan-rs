@@ -1,13 +1,108 @@
 //! Prompt embeddings → DMD denoise → TAEHV decode → RGB frames.
 
-use crate::{clock::StepClock, dit::WanDit, taehv::TaeHv};
+use crate::{clock::StepClock, dit::WanDit, taehv::TaeHv, vae::WanVae};
 use fastwan_core::{Result, backend::Backend, geometry::Geometry, rng::Rng, schedule::DmdSchedule};
 use std::time::Instant;
 
+/// Which latent decoder a run uses: TAEHV (tiny, the default everywhere)
+/// or the stock Wan VAE (`--decoder vae`, slower, marginally crisper).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoderKind {
+    Taehv,
+    Vae,
+}
+
+impl DecoderKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            DecoderKind::Taehv => "taehv",
+            DecoderKind::Vae => "vae",
+        }
+    }
+
+    /// `taehv`/`tiny` or `vae`/`stock`.
+    pub fn parse(s: &str) -> Option<DecoderKind> {
+        match s {
+            "taehv" | "tiny" => Some(DecoderKind::Taehv),
+            "vae" | "stock" => Some(DecoderKind::Vae),
+            _ => None,
+        }
+    }
+}
+
+/// A loaded latent decoder, either kind.
+pub enum Decoder<B: Backend> {
+    Tae(TaeHv<B>),
+    Vae(WanVae<B>),
+}
+
+impl<B: Backend> Decoder<B> {
+    pub fn kind(&self) -> DecoderKind {
+        match self {
+            Decoder::Tae(_) => DecoderKind::Taehv,
+            Decoder::Vae(_) => DecoderKind::Vae,
+        }
+    }
+
+    pub fn latent_channels(&self) -> usize {
+        match self {
+            Decoder::Tae(t) => t.cfg.latent_channels,
+            Decoder::Vae(v) => v.cfg.latent_channels,
+        }
+    }
+}
+
 pub struct Pipeline<B: Backend> {
     pub dit: WanDit<B>,
-    pub tae: TaeHv<B>,
+    /// Primary decoder (the `--decoder` choice; TAEHV by default).
+    pub decoder: Decoder<B>,
+    /// The other decoder when both are loaded (serve per-request choice).
+    pub alt_decoder: Option<Decoder<B>>,
     pub schedule: DmdSchedule,
+}
+
+impl<B: Backend> Pipeline<B> {
+    pub fn decoder_kind(&self) -> DecoderKind {
+        self.decoder.kind()
+    }
+
+    /// Every decoder this pipeline can run, primary first.
+    pub fn decoders(&self) -> Vec<DecoderKind> {
+        let mut v = vec![self.decoder.kind()];
+        if let Some(alt) = &self.alt_decoder {
+            v.push(alt.kind());
+        }
+        v
+    }
+
+    /// The loaded decoder of `kind` (primary when `None`).
+    pub fn pick(&self, kind: Option<DecoderKind>) -> Result<&Decoder<B>> {
+        match kind {
+            None => Ok(&self.decoder),
+            Some(k) if k == self.decoder.kind() => Ok(&self.decoder),
+            Some(k) => match &self.alt_decoder {
+                Some(alt) if alt.kind() == k => Ok(alt),
+                _ => Err(fastwan_core::Error::Msg(format!(
+                    "decoder {} is not loaded (available: {})",
+                    k.name(),
+                    self.decoders()
+                        .iter()
+                        .map(|d| d.name())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))),
+            },
+        }
+    }
+
+    /// TAEHV when loaded (the causal/streaming path is TAEHV-only).
+    pub fn tae(&self) -> Option<&TaeHv<B>> {
+        match (&self.decoder, &self.alt_decoder) {
+            (Decoder::Tae(t), _) => Some(t),
+            (_, Some(Decoder::Tae(t))) => Some(t),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -20,6 +115,8 @@ pub struct Options {
     pub tae_chunk: usize,
     /// `None`: VSA on a VSA checkpoint, dense otherwise.
     pub attention: Option<crate::dit::Attention>,
+    /// `None`: the pipeline's primary decoder.
+    pub decoder: Option<DecoderKind>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -238,9 +335,101 @@ impl<B: Backend> Pipeline<B> {
         t: &mut Timings,
         on: &mut dyn FnMut(Event<'_>),
     ) -> Video {
+        self.decode_kind_with(be, None, latent, g, chunk, t, on)
+            .expect("primary decoder is loaded")
+    }
+
+    /// Decode with the requested decoder (`None` = primary).
+    pub fn decode_kind_with(
+        &self,
+        be: &B,
+        kind: Option<DecoderKind>,
+        latent: &[f32],
+        g: &Geometry,
+        chunk: usize,
+        t: &mut Timings,
+        on: &mut dyn FnMut(Event<'_>),
+    ) -> Result<Video> {
         // One decode path for both: full generation and decode-only share
         // it, so a chunking change cannot make them disagree.
-        Self::decode_only_with(be, &self.tae, latent, g, chunk, t, on)
+        Ok(Self::decode_only_decoder_with(
+            be,
+            self.pick(kind)?,
+            latent,
+            g,
+            chunk,
+            t,
+            on,
+        ))
+    }
+
+    /// Decode-only with either decoder kind. `chunk` applies to TAEHV;
+    /// the stock VAE decodes the whole clip in one pass.
+    pub fn decode_only_decoder(
+        be: &B,
+        decoder: &Decoder<B>,
+        latent: &[f32],
+        g: &Geometry,
+        chunk: usize,
+        t: &mut Timings,
+    ) -> Video {
+        Self::decode_only_decoder_with(be, decoder, latent, g, chunk, t, &mut |_| {})
+    }
+
+    pub fn decode_only_decoder_with(
+        be: &B,
+        decoder: &Decoder<B>,
+        latent: &[f32],
+        g: &Geometry,
+        chunk: usize,
+        t: &mut Timings,
+        on: &mut dyn FnMut(Event<'_>),
+    ) -> Video {
+        match decoder {
+            Decoder::Tae(tae) => Self::decode_only_with(be, tae, latent, g, chunk, t, on),
+            Decoder::Vae(vae) => {
+                let t0 = Instant::now();
+                let (lt, lh, lw) = g.latent();
+                let c = vae.cfg.latent_channels;
+                let plane = lh * lw;
+                // [C, T, H, W] -> [T, C, H, W]
+                let mut z = Vec::with_capacity(lt * c * plane);
+                for f in 0..lt {
+                    for ch in 0..c {
+                        z.extend_from_slice(&latent[(ch * lt + f) * plane..][..plane]);
+                    }
+                }
+                let z = be.upload(&z);
+                let (rgb, frames) = vae.decode(be, &z, lt, lh, lw);
+                let (height, width) = (8 * lh, 8 * lw);
+                let s = fastwan_core::backend::PackShape {
+                    frames,
+                    skip: 0,
+                    h: height,
+                    w: width,
+                    p: 1,
+                    down: 1,
+                };
+                let packed = be.alloc_words(s.pixels());
+                be.pack_rgba8(&rgb, None, &s, &packed);
+                let raw = be.download_rgba8(&packed);
+                let rgb = fastwan_core::backend::rgba_to_rgb(&raw[..frames * height * width * 4]);
+                on(Event::Frames {
+                    first: 0,
+                    count: frames,
+                    width,
+                    height,
+                    rgb: &rgb,
+                });
+                t.decode_s = t0.elapsed().as_secs_f64();
+                Video {
+                    frames,
+                    width,
+                    height,
+                    rgb,
+                }
+            }
+        }
     }
 
     pub fn generate(&self, be: &B, embeds: &[f32], opt: &Options) -> Result<(Video, Timings)> {
@@ -257,7 +446,15 @@ impl<B: Backend> Pipeline<B> {
     ) -> Result<(Video, Timings)> {
         let mut t = Timings::default();
         let latent = self.denoise_with(be, embeds, opt, &mut t, on)?;
-        let video = self.decode_with(be, &latent, &opt.geometry, opt.tae_chunk, &mut t, on);
+        let video = self.decode_kind_with(
+            be,
+            opt.decoder,
+            &latent,
+            &opt.geometry,
+            opt.tae_chunk,
+            &mut t,
+            on,
+        )?;
         Ok((video, t))
     }
 }
@@ -285,7 +482,8 @@ mod tests {
                 fastwan_core::quant::WeightQuant::Native,
             )
             .unwrap(),
-            tae: TaeHv::load(&be, TaeConfig::tiny(), &src).unwrap(),
+            decoder: Decoder::Tae(TaeHv::load(&be, TaeConfig::tiny(), &src).unwrap()),
+            alt_decoder: None,
             schedule: DmdSchedule::fastwan_1_3b(),
         };
         let g = Geometry {

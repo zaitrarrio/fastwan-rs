@@ -6,8 +6,9 @@ re-implementation of the Wan path of
 model and written for consumer hardware instead of a datacenter.
 
 - **Model:** `FastVideo/FastWan2.1-T2V-1.3B-Diffusers`: Wan 2.1 DiT, 3 DMD
-  steps (`[1000, 757, 522]`), no CFG. Decoder: TAEHV `taew2_1`
-  (`taew2_2` loads too, for Wan 2.2 latents).
+  steps (`[1000, 757, 522]`), no CFG. Decoder: TAEHV `taew2_1` by default
+  (`taew2_2` loads too, for Wan 2.2 latents), or the stock Wan VAE with
+  `--decoder vae` (see "Decoder" below).
 - **Backends** (one op vocabulary, `fastwan_core::Backend`):
 
 | backend | runs on | precision | status |
@@ -33,6 +34,63 @@ int4-hqq-g64-ffn --out fastwan-int4.safetensors` writes a 1.18 GB checkpoint
 (0.88 GB with `int4-hqq-g64`) that `--transformer` loads directly. 4-bit
 gives a different sample per seed rather than a worse one; peak VRAM 3.4 GB
 (CUDA) / 5.4 GB (WebGPU).
+
+### Decoder: Tiny VAE (TAEHV, default) or stock VAE
+
+`--decoder taehv|vae` (aliases `tiny` / `stock`) on `generate`, `serve` and
+`decode-latents` picks which decoder turns the 16-channel latents into
+frames. **TAEHV is the default everywhere** — nothing changes unless you
+ask. The stock Wan VAE is marginally crisper (same-latents TAEHV-vs-VAE
+PSNR 29.3 / 26.7 / 20.9 dB on the 2026-12-13 prompts, frames
+near-indistinguishable at 480×272) but much slower to decode (diffusers
+on an RTX 4090: 0.64 s vs 0.06 s per 33-frame clip, 2026-12-13; this
+engine's CUDA decoder measured 6.1 s vs TAEHV's 0.27 s on an RTX 2000
+Ada — the stock VAE is ~30 TFLOP of causal convs) and its weights are
+~508 MB (`vae/diffusion_pytorch_model.safetensors`, encoder included)
+against TAEHV's 23 MB. Evidence:
+[`docs/runs/2026-12-13-q3-q4-vae-taehv/`](docs/runs/2026-12-13-q3-q4-vae-taehv/REPORT.md).
+
+The decoder choice is orthogonal to the DiT weights — every variant
+decodes either way:
+
+| DiT weights | `--decoder taehv` (default) | `--decoder vae` (stock) |
+|---|---|---|
+| native (bf16/f16) | ✓ | ✓ |
+| int8 (`--weights int8`) | ✓ | ✓ |
+| int4 (`--weights int4-hqq-g64[-ffn]`) | ✓ | ✓ |
+| sim3 (`--weights sim3-hqq-g64`, quality experiment) | ✓ | ✓ |
+
+**2-bit is not a variant.** `sim2` exists only as a simulation knob and
+collapsed to woven noise on every prompt under both decoders
+(2026-12-13 report above); it is not shipped, fetched, or offered. 3-bit
+keeps the scene but is clearly degraded — an experiment, not a Q4
+replacement.
+
+```bash
+# One clip, stock VAE (no --tae needed); drop the last two flags for TAEHV:
+./target/release/fastwan generate --transformer fastwan/transformer \
+    --embeds fox.safetensors --decoder vae --vae fastwan/vae --out fox.y4m
+# Decode a latent file either way:
+./target/release/fastwan decode-latents --latents clip.safetensors \
+    --decoder vae --vae fastwan/vae --out out.y4m
+./target/release/fastwan decode-latents --latents clip.safetensors \
+    --tae fastwan/taew2_1.safetensors --out out.y4m   # TAEHV, the default
+```
+
+`serve` loads **both** decoders when both weights are available
+(`--model-dir` implies `<dir>/vae` when present, `--vae` overrides;
+TAEHV from `--tae` or `<dir>/taew2_1.safetensors`), with `--decoder`
+naming the primary. `GET /api/info` reports `"decoder"` (primary) and
+`"decoders"` (available); `POST /api/generate` (and
+`/api/generate-latents`, validated though latents are
+decoder-independent) accepts `"decoder": "taehv" | "vae"` per request
+and refuses an unavailable pick with a 400 naming the fix. Prompt
+Studio shows a Decoder selector (Tiny VAE (TAEHV) / Stock VAE) when the
+engine offers both. `--decoder vae` with no VAE weights is a loud
+startup error, never a silent TAEHV fallback. Exceptions, also loud:
+`--causal` streams blocks through TAEHV only, `--profile tiny` is
+TAEHV-only (2 GiB budget), `--synthetic` is TAEHV-only, and the
+in-browser (WebGPU) mode stays TAEHV.
 
 `--backend auto` picks Metal on macOS when it is built in and a device
 answers, CUDA otherwise when built in and a device answers, and WebGPU
@@ -95,12 +153,13 @@ task clip             # UMT5 embed, then out/<prompt>-832x480x81-s7.mp4
 
 ```bash
 huggingface-cli download FastVideo/FastWan2.1-T2V-1.3B-Diffusers \
-    --include "transformer/*" "text_encoder/*" "tokenizer/*" --local-dir fastwan
+    --include "transformer/*" "text_encoder/*" "tokenizer/*" "vae/*" --local-dir fastwan
 huggingface-cli download madebyollin/taehv taew2_1.safetensors --local-dir fastwan
 ./target/release/fastwan serve --model-dir fastwan      # then open http://127.0.0.1:7860/
 ```
 
-`fastwan serve` keeps the DiT and TAEHV resident on the GPU, encodes prompts
+`fastwan serve` keeps the DiT and both decoders (TAEHV, plus the stock VAE
+from `fastwan/vae` when present) resident on the GPU, encodes prompts
 with a native UMT5-XXL port on the CPU (reading the bf16 weights straight from
 the mmapped files; budget ~12 GB of RAM for the page cache), and serves
 `web/demo.html`: type a prompt, pick a size, length and seed, and watch the
@@ -150,7 +209,7 @@ copy of the weights, open `/demo/?weights=<base URL>`.
 Prompt embeddings come from `scripts/encode_prompt.py`:
 
 ```bash
-huggingface-cli download FastVideo/FastWan2.1-T2V-1.3B-Diffusers --include "transformer/*" --local-dir fastwan
+huggingface-cli download FastVideo/FastWan2.1-T2V-1.3B-Diffusers --include "transformer/*" "vae/*" --local-dir fastwan
 huggingface-cli download madebyollin/taehv taew2_1.safetensors --local-dir fastwan
 python scripts/encode_prompt.py "a fox running through snow" fox.safetensors
 ./target/release/fastwan generate --transformer fastwan/transformer --tae fastwan/taew2_1.safetensors \
@@ -224,6 +283,11 @@ Trees land at `DIR/<tree>/` with a `.weights.tsv` record. FastWan's
 Diffusers tree comes from the Hub; the quantized DiTs, TAEHV and
 Self-Forcing are in R2 only, through a presigned plan
 (`scripts/weights/plan.py -v VARIANT > plan.json`), never keys on a box.
+Every variant (`fastwan`, `fastwan-int8`, `fastwan-int4`, `self-forcing`)
+fetches **both** decoders — TAEHV at `DIR/auxiliary/tae/taew2_1.safetensors`
+(`--tae`) and the stock VAE at `DIR/fastwan21-1.3b/vae`
+(`--decoder vae --vae …`) — so the decoder choice works with whichever
+DiT variant was fetched.
 
 ## WebGPU test page
 
@@ -241,7 +305,7 @@ crates/fastwan-cpu     reference backend
 crates/fastwan-wgpu    WebGPU backend (src/shaders/*.wgsl)
 crates/fastwan-cuda    CUDA backend (src/kernels.cu, NVRTC + cuBLAS)
 crates/fastwan-metal   native Metal backend for Apple Silicon (src/shaders/*.metal)
-crates/fastwan-model   Wan DiT, TAEHV, ×4 upscaler, DMD pipeline, conformance checker
+crates/fastwan-model   Wan DiT, TAEHV + stock Wan VAE decoders, ×4 upscaler, DMD pipeline, conformance checker
 crates/fastwan-web     the WebGPU engine as wasm, for Prompt Studio's in-browser mode
 crates/fastwan-text    tokenizer + UMT5-XXL encoder (CPU, bf16 weights in place)
 crates/fastwan-cli     the `fastwan` binary (plan / check / bench / generate / serve)

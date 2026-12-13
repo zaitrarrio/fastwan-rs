@@ -534,6 +534,39 @@ pub trait Backend {
     /// In place: `x = tanh(x / s) · s` over the first `n` elements.
     fn tanh_clamp(&self, x: &Self::Buf, n: usize, s: f32);
 
+    /// In place channel RMS norm on `x` laid out `[frames, c, plane]`:
+    /// per `(frame, position)`, `x ← x / ‖x‖₂ · √c · gamma[c]` (diffusers
+    /// `WanRMS_norm`: `F.normalize` over channels, eps 1e-12), then SiLU
+    /// when `silu`. The stock Wan VAE's norm; TAEHV does not use it.
+    #[allow(clippy::too_many_arguments)]
+    fn channel_rms(
+        &self,
+        x: &Self::Buf,
+        frames: usize,
+        c: usize,
+        plane: usize,
+        gamma: &Self::Buf,
+        silu: bool,
+    );
+
+    /// `out[col, row] = x[row, col]` for a `[rows, cols]` matrix.
+    fn transpose(&self, x: &Self::Buf, rows: usize, cols: usize, out: &Self::Buf);
+
+    /// Single-head softmax attention at any head dim (the stock Wan VAE's
+    /// mid block is one 384-wide head, past the fused kernels' 128 cap):
+    /// `q`/`k`/`v` are `[sq|sk, d]`, `out` is `[sq, d]`, scale `1/√d`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_wide(
+        &self,
+        q: &Self::Buf,
+        k: &Self::Buf,
+        v: &Self::Buf,
+        sq: usize,
+        sk: usize,
+        d: usize,
+        out: &Self::Buf,
+    );
+
     // ---- frames out ------------------------------------------------------
     /// A buffer of `n` 32-bit words that `download` returns bit-exactly (each
     /// f32's bits are the word). Activations may be narrower (CUDA: bf16).

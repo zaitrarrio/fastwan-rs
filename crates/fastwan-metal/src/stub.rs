@@ -221,6 +221,15 @@ impl Backend for Metal {
     fn tanh_clamp(&self, _: &MBuf, _: usize, _: f32) {
         unreachable!("Metal requires macOS")
     }
+    fn channel_rms(&self, _: &MBuf, _: usize, _: usize, _: usize, _: &MBuf, _: bool) {
+        unreachable!("Metal requires macOS")
+    }
+    fn transpose(&self, _: &MBuf, _: usize, _: usize, _: &MBuf) {
+        unreachable!("Metal requires macOS")
+    }
+    fn attention_wide(&self, _: &MBuf, _: &MBuf, _: &MBuf, _: usize, _: usize, _: usize, _: &MBuf) {
+        unreachable!("Metal requires macOS")
+    }
     fn pack_rgba8(&self, _: &MBuf, _: Option<&MBuf>, _: &PackShape, _: &MBuf) {
         unreachable!("Metal requires macOS")
     }

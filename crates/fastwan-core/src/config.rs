@@ -140,6 +140,55 @@ impl WanConfig {
     }
 }
 
+/// Stock Wan 2.1 VAE decoder (diffusers `AutoencoderKLWan`, the `vae/`
+/// folder of a Wan2.1 diffusers checkpoint): base_dim 96, dim_mult
+/// [1, 2, 4, 4], 2 residual blocks per level, temporal downsample
+/// [false, true, true] (decoder upsamples time in its first two stages).
+/// Decoder only; the encoder is not implemented.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VaeConfig {
+    pub base_dim: usize,
+    pub latent_channels: usize,
+    /// Channel multiplier per level, shallowest first.
+    pub dim_mult: [usize; 4],
+    pub num_res_blocks: usize,
+}
+
+impl VaeConfig {
+    pub fn wan21() -> Self {
+        Self {
+            base_dim: 96,
+            latent_channels: 16,
+            dim_mult: [1, 2, 4, 4],
+            num_res_blocks: 2,
+        }
+    }
+
+    /// Small enough for CPU parity tests, same topology.
+    pub fn tiny() -> Self {
+        Self {
+            base_dim: 8,
+            latent_channels: 4,
+            dim_mult: [1, 2, 4, 4],
+            num_res_blocks: 2,
+        }
+    }
+
+    /// Decoder stage widths, deepest first: [384, 384, 192, 96] for
+    /// Wan 2.1. Stage s resnets output `dims()[s]`; its upsampler (stages
+    /// 0..2) outputs `dims()[s + 2]` for s < 2 (the temporal stages halve
+    /// channels) and `dims()[3]` for stage 2.
+    pub fn dims(&self) -> [usize; 4] {
+        let m = self.dim_mult;
+        [
+            self.base_dim * m[3],
+            self.base_dim * m[2],
+            self.base_dim * m[1],
+            self.base_dim * m[0],
+        ]
+    }
+}
+
 /// TAEHV (madebyollin/taehv) decoder for Wan 2.1 latents: `taew2_1.safetensors`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaeConfig {

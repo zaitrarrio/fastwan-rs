@@ -251,6 +251,101 @@ extern "C" __global__ void fw_tanh_clamp(u64 x_, long n, float s) {
     x[i] = bf(tanhf(ld(x, i) / s) * s);
 }
 
+// Backend::channel_rms: one thread per (frame, position), norm over channels.
+extern "C" __global__ void fw_channel_rms(u64 x_, const u64 g_, long npos, int c, long plane, int silu) {
+    bf16_t* x = (bf16_t*)x_;
+    const bf16_t* gamma = (const bf16_t*)g_;
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= npos) return;
+    const long f = i / plane, p = i % plane;
+    const long base = f * c * plane + p;
+    float ss = 0.0f;
+    for (int ch = 0; ch < c; ++ch) { float v = ld(x, base + (long)ch * plane); ss += v * v; }
+    const float inv = sqrtf((float)c) / fmaxf(sqrtf(ss), 1e-12f);
+    for (int ch = 0; ch < c; ++ch) {
+        float v = ld(x, base + (long)ch * plane) * inv * ld(gamma, ch);
+        if (silu) v = v / (1.0f + expf(-v));
+        x[base + (long)ch * plane] = bf(v);
+    }
+}
+
+// Backend::transpose: out[col, row] = x[row, col].
+extern "C" __global__ void fw_transpose(const u64 x_, u64 out_, long n, int rows, int cols) {
+    const bf16_t* x = (const bf16_t*)x_;
+    bf16_t* out = (bf16_t*)out_;
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const long r = i / cols, c = i % cols;
+    out[c * rows + r] = x[i];
+}
+
+// Backend::attention_wide: single head, any d <= 384. One warp per query
+// (8 queries per block), lanes split the head dim, K/V stream through
+// shared tiles of 16 keys with an online softmax. The naive one-thread-
+// per-query version re-read all of K/V per query uncoalesced and took
+// most of a 6.6 s stock-VAE decode on an RTX 2000 Ada.
+extern "C" __global__ void fw_attention_wide(const u64 q_, const u64 k_, const u64 v_, u64 out_,
+                                             int sq, int sk, int d, float scale) {
+    const bf16_t *q = (const bf16_t*)q_, *k = (const bf16_t*)k_, *v = (const bf16_t*)v_;
+    bf16_t* out = (bf16_t*)out_;
+    __shared__ bf16_t ks[16 * 384];
+    __shared__ bf16_t vs[16 * 384];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int i = blockIdx.x * 8 + warp;
+    const bool live = i < sq;
+    float qr[12], acc[12];
+    #pragma unroll
+    for (int e = 0; e < 12; ++e) {
+        const int c = lane + 32 * e;
+        qr[e] = (live && c < d) ? ld(q, (long)i * d + c) * scale : 0.0f;
+        acc[e] = 0.0f;
+    }
+    float m = -3.0e38f, l = 0.0f;
+    for (int j0 = 0; j0 < sk; j0 += 16) {
+        const int nk = min(16, sk - j0);
+        for (int e = threadIdx.x; e < 16 * d; e += 256) {
+            const int jj = e / d, c = e % d;
+            ks[jj * 384 + c] = jj < nk ? k[(long)(j0 + jj) * d + c] : (bf16_t)0;
+            vs[jj * 384 + c] = jj < nk ? v[(long)(j0 + jj) * d + c] : (bf16_t)0;
+        }
+        __syncthreads();
+        if (live) {
+            for (int jj = 0; jj < nk; ++jj) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int e = 0; e < 12; ++e) {
+                    const int c = lane + 32 * e;
+                    if (c < d) dot = fmaf(qr[e], ld(ks, jj * 384 + c), dot);
+                }
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+                const float mt = fmaxf(m, dot);
+                const float corr = expf(m - mt);
+                l *= corr;
+                const float pr = expf(dot - mt);
+                l += pr;
+                #pragma unroll
+                for (int e = 0; e < 12; ++e) {
+                    const int c = lane + 32 * e;
+                    acc[e] *= corr;
+                    if (c < d) acc[e] = fmaf(pr, ld(vs, jj * 384 + c), acc[e]);
+                }
+                m = mt;
+            }
+        }
+        __syncthreads();
+    }
+    if (live) {
+        const float invl = 1.0f / l;
+        #pragma unroll
+        for (int e = 0; e < 12; ++e) {
+            const int c = lane + 32 * e;
+            if (c < d) out[(long)i * d + c] = bf(acc[e] * invl);
+        }
+    }
+}
+
 // Packed 8-bit RGBA frames (Backend::pack_rgba8), one thread per pixel:
 // src [skip + frames, 3·p², h, w] bf16, optional base [skip + frames, h, w]
 // packed 8-bit RGBA added (÷255) after a nearest ×p upsample; out is u32.
