@@ -161,7 +161,8 @@ fn main() {
         // Clip mode at Prompt Studio's 5 s length (21 latent frames: VSA).
         let pipe = Pipeline {
             dit,
-            tae,
+            decoder: Decoder::Tae(tae),
+            alt_decoder: None,
             schedule: fastwan_core::DmdSchedule::fastwan_1_3b(),
         };
         let opt = Options {
