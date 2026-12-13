@@ -16,7 +16,7 @@ use fastwan_core::{
     weights::{SafetensorsDir, Synthetic, WeightSource, tae_manifest, wan_manifest},
 };
 use fastwan_cpu::Cpu;
-use fastwan_model::{Options, Pipeline, TaeHv, WanDit};
+use fastwan_model::{Decoder, Options, Pipeline, TaeHv, WanDit};
 use safetensors::Dtype;
 use std::path::Path;
 
@@ -87,7 +87,8 @@ fn main() {
         let cpu = Cpu;
         let pipe = Pipeline {
             dit: WanDit::load_with(&cpu, cfg.clone(), &file, WeightQuant::Native).unwrap(),
-            tae: TaeHv::load(&cpu, tcfg.clone(), &tsrc).unwrap(),
+            decoder: Decoder::Tae(TaeHv::load(&cpu, tcfg.clone(), &tsrc).unwrap()),
+            alt_decoder: None,
             schedule: fastwan_core::DmdSchedule::fastwan_1_3b(),
         };
         let opt = Options {
@@ -96,6 +97,7 @@ fn main() {
             ffn_chunk: usize::MAX,
             tae_chunk: 2,
             attention: None,
+            decoder: None,
         };
         let (video, _) = pipe.generate(&cpu, &padded, &opt).unwrap();
         std::fs::write(out.join(format!("tiny-{tag}.ref.rgb")), &video.rgb).unwrap();
@@ -172,6 +174,7 @@ fn main() {
             ffn_chunk: usize::MAX,
             tae_chunk: 2,
             attention: None,
+            decoder: None,
         };
         let (video, _) = pipe.generate(&cpu, &padded, &opt).unwrap();
         std::fs::write(out.join("tiny-f16.clip81.rgb"), &video.rgb).unwrap();

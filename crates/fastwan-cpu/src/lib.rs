@@ -824,6 +824,76 @@ impl Backend for Cpu {
             *v = (*v / s).tanh() * s;
         }
     }
+
+    fn channel_rms(
+        &self,
+        x: &CpuBuf,
+        frames: usize,
+        c: usize,
+        plane: usize,
+        gamma: &CpuBuf,
+        silu: bool,
+    ) {
+        let gamma = gamma.r();
+        let mut x = x.w();
+        let scale = (c as f32).sqrt();
+        for f in 0..frames {
+            for p in 0..plane {
+                let at = |ch: usize| (f * c + ch) * plane + p;
+                let norm = (0..c).map(|ch| x[at(ch)] * x[at(ch)]).sum::<f32>().sqrt();
+                let inv = scale / norm.max(1e-12);
+                for ch in 0..c {
+                    let v = x[at(ch)] * inv * gamma[ch];
+                    x[at(ch)] = if silu { v / (1.0 + (-v).exp()) } else { v };
+                }
+            }
+        }
+    }
+
+    fn transpose(&self, x: &CpuBuf, rows: usize, cols: usize, out: &CpuBuf) {
+        let x = x.r();
+        let mut o = out.w();
+        for r in 0..rows {
+            for c in 0..cols {
+                o[c * rows + r] = x[r * cols + c];
+            }
+        }
+    }
+
+    fn attention_wide(
+        &self,
+        q: &CpuBuf,
+        k: &CpuBuf,
+        v: &CpuBuf,
+        sq: usize,
+        sk: usize,
+        d: usize,
+        out: &CpuBuf,
+    ) {
+        let (q, k, v) = (q.r(), k.r(), v.r());
+        let mut o = out.w();
+        let scale = 1.0 / (d as f32).sqrt();
+        o[..sq * d]
+            .par_chunks_mut(d)
+            .enumerate()
+            .for_each(|(i, row)| {
+                let mut scores = vec![0f32; sk];
+                let mut m = f32::MIN;
+                for j in 0..sk {
+                    let s: f32 = (0..d).map(|c| q[i * d + c] * k[j * d + c]).sum::<f32>() * scale;
+                    scores[j] = s;
+                    m = m.max(s);
+                }
+                let mut l = 0f32;
+                for s in &mut scores {
+                    *s = (*s - m).exp();
+                    l += *s;
+                }
+                for c in 0..d {
+                    row[c] = (0..sk).map(|j| scores[j] * v[j * d + c]).sum::<f32>() / l;
+                }
+            });
+    }
 }
 
 #[cfg(test)]

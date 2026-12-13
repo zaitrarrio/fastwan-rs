@@ -4,6 +4,8 @@
 //   op 2 tanh_clamp:    x = tanh(x / s) · s
 //   op 3 patchify:      x[tok, f] = y[latent]       (gather)
 //   op 4 unpatchify:    x[latent] = y[tok, f]       (gather)
+//   op 6 channel_rms:   x[frames,dim,hh] normed over dim per position, aux=gamma, gate=silu
+//   op 7 transpose:     x[col,dim] = y[row,col], dim=cols, hh=rows
 //   op 5 add_act:       x[c + i] = act(x[c + i] + y[t + i]), act = gelu_tanh if gate != 0
 struct P { n: u32, op: u32, dim: u32, gate: u32, has_aux: u32, c: u32, t: u32, hh: u32, ww: u32, pp: u32, s0: f32, s1: f32 }
 @group(0) @binding(0) var<uniform> p: P;
@@ -29,6 +31,28 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
             } else {
                 x[p.c + i] = s;
             }
+        }
+        case 6u: {
+            // i = frame*hh + pos; norm over dim channels at that position.
+            let f = i / p.hh;
+            let pos = i % p.hh;
+            let base = f * p.dim * p.hh + pos;
+            var ss = 0.0;
+            for (var ch = 0u; ch < p.dim; ch = ch + 1u) {
+                let v = x[base + ch * p.hh];
+                ss = ss + v * v;
+            }
+            let inv = sqrt(f32(p.dim)) / max(sqrt(ss), 1e-12);
+            for (var ch = 0u; ch < p.dim; ch = ch + 1u) {
+                var v = x[base + ch * p.hh] * inv * aux[ch];
+                if (p.gate != 0u) { v = v / (1.0 + exp(-v)); }
+                x[base + ch * p.hh] = v;
+            }
+        }
+        case 7u: {
+            let r = i / p.dim;
+            let c = i % p.dim;
+            x[c * p.hh + r] = y[i];
         }
         case 3u: {
             // i = tok·F + f, f = c'·p² + kh·p + kw

@@ -115,6 +115,9 @@ struct Kernels {
     gate_residual: CudaFunction,
     dmd_step: CudaFunction,
     tanh_clamp: CudaFunction,
+    channel_rms: CudaFunction,
+    transpose: CudaFunction,
+    attention_wide: CudaFunction,
     add_act: CudaFunction,
     rope_heads: CudaFunction,
     kv_ema: CudaFunction,
@@ -425,6 +428,9 @@ impl Cuda {
             gate_residual: get("fw_gate_residual")?,
             dmd_step: get("fw_dmd_step")?,
             tanh_clamp: get("fw_tanh_clamp")?,
+            channel_rms: get("fw_channel_rms")?,
+            transpose: get("fw_transpose")?,
+            attention_wide: get("fw_attention_wide")?,
             add_act: get("fw_add_act")?,
             rope_heads: get("fw_rope_heads")?,
             kv_ema: get("fw_kv_ema")?,
@@ -531,7 +537,7 @@ impl Cuda {
 
     fn kernel_name(&self, f: &CudaFunction) -> &'static str {
         let k = &self.f;
-        let all: [(&CudaFunction, &'static str); 29] = [
+        let all: [(&CudaFunction, &'static str); 32] = [
             (&k.attention_mma_v[0], "attention (mma v1)"),
             (&k.attention_mma_v[1], "attention (mma v2)"),
             (&k.vsa_fine_mma_v[0], "vsa fine (mma v1)"),
@@ -552,6 +558,9 @@ impl Cuda {
             (&k.fp8_epilogue, "fp8 scale+bias+act"),
             (&k.dequant_f8, "dequant fp8 (fallback)"),
             (&k.tanh_clamp, "tanh_clamp"),
+            (&k.channel_rms, "channel_rms"),
+            (&k.transpose, "transpose"),
+            (&k.attention_wide, "attention (wide)"),
             (&k.add_act, "add_act"),
             (&k.rope_heads, "rope_heads"),
             (&k.kv_ema, "kv_ema"),
@@ -1596,6 +1605,75 @@ impl Backend for Cuda {
             Self::elems(n),
             (256, 1, 1),
             &[Arg::P(self.ptr(x)), Arg::L(n as i64), Arg::F(s)],
+        );
+    }
+
+    fn channel_rms(
+        &self,
+        x: &CuBuf,
+        frames: usize,
+        c: usize,
+        plane: usize,
+        gamma: &CuBuf,
+        silu: bool,
+    ) {
+        let npos = frames * plane;
+        self.launch(
+            &self.f.channel_rms,
+            Self::elems(npos),
+            (256, 1, 1),
+            &[
+                Arg::P(self.ptr(x)),
+                Arg::P(self.ptr(gamma)),
+                Arg::L(npos as i64),
+                Arg::I(c as i32),
+                Arg::L(plane as i64),
+                Arg::I(silu as i32),
+            ],
+        );
+    }
+
+    fn transpose(&self, x: &CuBuf, rows: usize, cols: usize, out: &CuBuf) {
+        let n = rows * cols;
+        self.launch(
+            &self.f.transpose,
+            Self::elems(n),
+            (256, 1, 1),
+            &[
+                Arg::P(self.ptr(x)),
+                Arg::P(self.ptr(out)),
+                Arg::L(n as i64),
+                Arg::I(rows as i32),
+                Arg::I(cols as i32),
+            ],
+        );
+    }
+
+    fn attention_wide(
+        &self,
+        q: &CuBuf,
+        k: &CuBuf,
+        v: &CuBuf,
+        sq: usize,
+        sk: usize,
+        d: usize,
+        out: &CuBuf,
+    ) {
+        assert!(d <= 384, "attention_wide kernel supports d <= 384");
+        self.launch(
+            &self.f.attention_wide,
+            Self::elems(sq),
+            (256, 1, 1),
+            &[
+                Arg::P(self.ptr(q)),
+                Arg::P(self.ptr(k)),
+                Arg::P(self.ptr(v)),
+                Arg::P(self.ptr(out)),
+                Arg::I(sq as i32),
+                Arg::I(sk as i32),
+                Arg::I(d as i32),
+                Arg::F(1.0 / (d as f32).sqrt()),
+            ],
         );
     }
 }

@@ -251,6 +251,60 @@ extern "C" __global__ void fw_tanh_clamp(u64 x_, long n, float s) {
     x[i] = bf(tanhf(ld(x, i) / s) * s);
 }
 
+// Backend::channel_rms: one thread per (frame, position), norm over channels.
+extern "C" __global__ void fw_channel_rms(u64 x_, const u64 g_, long npos, int c, long plane, int silu) {
+    bf16_t* x = (bf16_t*)x_;
+    const bf16_t* gamma = (const bf16_t*)g_;
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= npos) return;
+    const long f = i / plane, p = i % plane;
+    const long base = f * c * plane + p;
+    float ss = 0.0f;
+    for (int ch = 0; ch < c; ++ch) { float v = ld(x, base + (long)ch * plane); ss += v * v; }
+    const float inv = sqrtf((float)c) / fmaxf(sqrtf(ss), 1e-12f);
+    for (int ch = 0; ch < c; ++ch) {
+        float v = ld(x, base + (long)ch * plane) * inv * ld(gamma, ch);
+        if (silu) v = v / (1.0f + expf(-v));
+        x[base + (long)ch * plane] = bf(v);
+    }
+}
+
+// Backend::transpose: out[col, row] = x[row, col].
+extern "C" __global__ void fw_transpose(const u64 x_, u64 out_, long n, int rows, int cols) {
+    const bf16_t* x = (const bf16_t*)x_;
+    bf16_t* out = (bf16_t*)out_;
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const long r = i / cols, c = i % cols;
+    out[c * rows + r] = x[i];
+}
+
+// Backend::attention_wide: single head, any d <= 384, one query per thread.
+extern "C" __global__ void fw_attention_wide(const u64 q_, const u64 k_, const u64 v_, u64 out_,
+                                             int sq, int sk, int d, float scale) {
+    const bf16_t *q = (const bf16_t*)q_, *k = (const bf16_t*)k_, *v = (const bf16_t*)v_;
+    bf16_t* out = (bf16_t*)out_;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= sq) return;
+    float qr[384], acc[384];
+    for (int c = 0; c < d; ++c) { qr[c] = ld(q, (long)i * d + c) * scale; acc[c] = 0.0f; }
+    float m = -3.0e38f, l = 0.0f;
+    for (int j = 0; j < sk; ++j) {
+        float dot = 0.0f;
+        for (int c = 0; c < d; ++c) dot = fmaf(qr[c], ld(k, (long)j * d + c), dot);
+        const float mt = fmaxf(m, dot);
+        const float corr = expf(m - mt);
+        l *= corr;
+        for (int c = 0; c < d; ++c) acc[c] *= corr;
+        const float p = expf(dot - mt);
+        l += p;
+        for (int c = 0; c < d; ++c) acc[c] = fmaf(p, ld(v, (long)j * d + c), acc[c]);
+        m = mt;
+    }
+    const float invl = 1.0f / l;
+    for (int c = 0; c < d; ++c) out[(long)i * d + c] = bf(acc[c] * invl);
+}
+
 // Packed 8-bit RGBA frames (Backend::pack_rgba8), one thread per pixel:
 // src [skip + frames, 3·p², h, w] bf16, optional base [skip + frames, h, w]
 // packed 8-bit RGBA added (÷255) after a nearest ×p upsample; out is u32.

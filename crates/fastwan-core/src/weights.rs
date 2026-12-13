@@ -9,7 +9,7 @@
 
 use crate::{
     Error, Result,
-    config::{TaeConfig, WanConfig},
+    config::{TaeConfig, VaeConfig, WanConfig},
     rng::Rng,
 };
 use std::collections::HashMap;
@@ -411,6 +411,92 @@ pub fn tae_manifest(cfg: &TaeConfig) -> Vec<(String, Vec<usize>)> {
         vec![cfg.out_channels(), nf[3], 3, 3],
     ));
     v.push(("decoder.22.bias".into(), vec![cfg.out_channels()]));
+    v
+}
+
+/// Every tensor the stock Wan VAE decoder reads (diffusers
+/// `AutoencoderKLWan` keys; encoder tensors are not listed).
+pub fn vae_manifest() -> Vec<(String, Vec<usize>)> {
+    vae_manifest_cfg(&VaeConfig::wan21())
+}
+
+/// [`vae_manifest`] for a non-stock config (tiny parity tests).
+pub fn vae_manifest_cfg(cfg: &VaeConfig) -> Vec<(String, Vec<usize>)> {
+    let dims = cfg.dims();
+    let z = cfg.latent_channels;
+    let mut v: Vec<(String, Vec<usize>)> = vec![
+        ("post_quant_conv.weight".into(), vec![z, z, 1, 1, 1]),
+        ("post_quant_conv.bias".into(), vec![z]),
+        ("decoder.conv_in.weight".into(), vec![dims[0], z, 3, 3, 3]),
+        ("decoder.conv_in.bias".into(), vec![dims[0]]),
+    ];
+    let res = |v: &mut Vec<(String, Vec<usize>)>, p: &str, cin: usize, cout: usize| {
+        if cin != cout {
+            v.push((
+                format!("{p}.conv_shortcut.weight"),
+                vec![cout, cin, 1, 1, 1],
+            ));
+            v.push((format!("{p}.conv_shortcut.bias"), vec![cout]));
+        }
+        v.push((format!("{p}.norm1.gamma"), vec![cin]));
+        v.push((format!("{p}.conv1.weight"), vec![cout, cin, 3, 3, 3]));
+        v.push((format!("{p}.conv1.bias"), vec![cout]));
+        v.push((format!("{p}.norm2.gamma"), vec![cout]));
+        v.push((format!("{p}.conv2.weight"), vec![cout, cout, 3, 3, 3]));
+        v.push((format!("{p}.conv2.bias"), vec![cout]));
+    };
+    res(&mut v, "decoder.mid_block.resnets.0", dims[0], dims[0]);
+    let d = dims[0];
+    v.push(("decoder.mid_block.attentions.0.norm.gamma".into(), vec![d]));
+    v.push((
+        "decoder.mid_block.attentions.0.to_qkv.weight".into(),
+        vec![3 * d, d, 1, 1],
+    ));
+    v.push((
+        "decoder.mid_block.attentions.0.to_qkv.bias".into(),
+        vec![3 * d],
+    ));
+    v.push((
+        "decoder.mid_block.attentions.0.proj.weight".into(),
+        vec![d, d, 1, 1],
+    ));
+    v.push(("decoder.mid_block.attentions.0.proj.bias".into(), vec![d]));
+    res(&mut v, "decoder.mid_block.resnets.1", dims[0], dims[0]);
+    for stage in 0..4 {
+        let cout = dims[stage];
+        // First resnet input: conv_in width at stage 0, else the previous
+        // upsampler's output width.
+        let first_in = match stage {
+            0 => dims[0],
+            1 | 2 => dims[2],
+            _ => dims[3],
+        };
+        for r in 0..=cfg.num_res_blocks {
+            let rin = if r == 0 { first_in } else { cout };
+            res(
+                &mut v,
+                &format!("decoder.up_blocks.{stage}.resnets.{r}"),
+                rin,
+                cout,
+            );
+        }
+        if stage < 3 {
+            let up = format!("decoder.up_blocks.{stage}.upsamplers.0");
+            if stage < 2 {
+                v.push((
+                    format!("{up}.time_conv.weight"),
+                    vec![2 * cout, cout, 3, 1, 1],
+                ));
+                v.push((format!("{up}.time_conv.bias"), vec![2 * cout]));
+            }
+            let up_out = if stage < 2 { dims[2] } else { dims[3] };
+            v.push((format!("{up}.resample.1.weight"), vec![up_out, cout, 3, 3]));
+            v.push((format!("{up}.resample.1.bias"), vec![up_out]));
+        }
+    }
+    v.push(("decoder.norm_out.gamma".into(), vec![dims[3]]));
+    v.push(("decoder.conv_out.weight".into(), vec![3, dims[3], 3, 3, 3]));
+    v.push(("decoder.conv_out.bias".into(), vec![3]));
     v
 }
 

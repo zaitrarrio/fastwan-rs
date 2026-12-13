@@ -149,6 +149,8 @@ code { font: 0.85em var(--f-mono); background: var(--accent-soft); padding: 1px 
         <label class="field"><span class="label">Length</span><select id="length"></select></label>
       </div>
       <label class="check" id="bw-up-row" hidden><span>Upscale</span> <select id="bw-up"><option value="">off</option><option value="2">×2</option><option value="4">×4</option></select> <span class="hint" id="bw-up-hint"></span></label>
+      <label class="field" id="decoder-row" hidden><span class="label">Decoder</span><select id="decoder"><option value="taehv">Tiny VAE (TAEHV) — fast</option><option value="vae">Stock VAE — slower, marginally crisper</option></select></label>
+      <p class="hint" id="decoder-hint" hidden></p>
       <div class="row">
         <label class="field"><span class="label">Seed</span><input id="seed" type="number" min="0" step="1" placeholder="random"></label>
         <button type="button" class="ghost" id="dice" style="flex:0 0 auto">New seed</button>
@@ -277,6 +279,7 @@ async function refreshInfo() {
   warmState();
   fillOptions();
   setupUpscale(info.upscale || []);
+  setupDecoder(info.decoders || [], info.decoder);
   $("go").disabled = !!job;
 }
 // Ad-hoc prompts: only the engine can encode them (resident UMT5, or the
@@ -484,6 +487,7 @@ async function generate(e) {
   if (MODE === "engine" && adhoc && info && !info.encoder_warm && !info.synthetic) $("cold-note").hidden = false;
   const body = { prompt: $("prompt").value, width, height, frames: +$("length").value };
   if (+$("bw-up").value && info?.upscale?.includes(+$("bw-up").value)) body.upscale = +$("bw-up").value;
+  if (!$("decoder-row").hidden && info?.decoders?.includes($("decoder").value)) body.decoder = $("decoder").value;
   if ($("seed").value !== "") body.seed = Math.max(0, Math.floor(+$("seed").value));
   $("go").disabled = true; $("go").textContent = "Generating…";
   try {
@@ -691,7 +695,7 @@ function setMode(m) {
   document.querySelectorAll("#modes button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === m)));
   $("browser-panel").hidden = m !== "browser";
   $("where-engine").hidden = m === "browser"; $("where-browser").hidden = m !== "browser";
-  if (m === "engine") { $("bw-progress").hidden = true; info = null; applyGallery(null); setupUpscale([]); setEngine("wait", "Connecting to the local engine…"); }
+  if (m === "engine") { $("bw-progress").hidden = true; info = null; applyGallery(null); setupUpscale([]); setupDecoder([], null); setEngine("wait", "Connecting to the local engine…"); }
   else { $("connect").hidden = true; clearTimeout(infoTimer); }
   refreshInfo();
 }
@@ -700,11 +704,12 @@ function mb(n) { return n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : (n / 1e6).toFi
 async function showBrowserInfo() {
   updateAdhocNote();
   warmState();
+  setupDecoder(["taehv"], "taehv"); // in-browser mode is TAEHV-only
   if (bw.loaded) {
-    info = { ready: true, model: bw.loaded, backend: bw.eng.adapter(), gallery: bw.entries.map((e) => e.prompt), max_pixels: MOBILE ? 480 * 272 : 832 * 480, max_frames: MOBILE ? 33 : 81, synthetic: bw.manifest.model === "tiny", long: !!bw.long };
+    info = { ready: true, model: bw.loaded, backend: bw.eng.adapter(), gallery: bw.entries.map((e) => e.prompt), max_pixels: MOBILE ? 480 * 272 : 832 * 480, max_frames: MOBILE ? 33 : 81, synthetic: bw.manifest.model === "tiny", long: !!bw.long, decoder: "taehv", decoders: ["taehv"] };
     setEngine("ok", `${info.model} · ${info.backend}`);
     $("synthetic").hidden = true;
-    applyGallery(info.gallery); updateAdhocNote(); fillOptions(); $("go").disabled = !!job;
+    applyGallery(info.gallery); updateAdhocNote(); fillOptions(); setupDecoder(info.decoders, info.decoder); $("go").disabled = !!job;
     return;
   }
   info = null; $("go").disabled = true;
@@ -847,6 +852,34 @@ function setupUpscale(list) {
   };
   if (!setupUpscale.sized) { $("size").addEventListener("change", upHint); setupUpscale.sized = true; }
   $("bw-up-row").hidden = !list.length; upHint();
+}
+// The Decoder control: shown only when the engine has both decoders
+// resident (/api/info "decoders"); the pick rides in the generate
+// request and is remembered like the upscale choice. In-browser
+// (WebGPU) mode is TAEHV-only, so the row stays hidden there.
+function setupDecoder(list, primary) {
+  const row = $("decoder-row"), sel = $("decoder");
+  const both = MODE === "engine" && list.includes("taehv") && list.includes("vae");
+  row.hidden = !both;
+  if (!both) {
+    // No choice to offer: say so only in browser mode, where a visitor
+    // might expect the stock VAE; a single-decoder engine needs no note.
+    const hint = $("decoder-hint");
+    hint.hidden = MODE !== "browser";
+    hint.textContent = "Decoder: Tiny VAE (TAEHV) in this browser; the Stock VAE needs the local engine.";
+    return;
+  }
+  const pref = store("fastwan.decoder");
+  sel.value = list.includes(pref) ? pref : (primary || "taehv");
+  sel.onchange = () => { store("fastwan.decoder", sel.value); decoderHint(); };
+  decoderHint();
+}
+function decoderHint() {
+  const hint = $("decoder-hint");
+  hint.hidden = false;
+  hint.textContent = $("decoder").value === "vae"
+    ? "Stock Wan VAE: marginally crisper, ~10× slower to decode (0.64 s vs 0.06 s per 33-frame clip on a 4090)."
+    : "Tiny VAE (TAEHV): the fast default; near-indistinguishable from the stock VAE at these sizes.";
 }
 function upScaleChosen() { return bw.manifest?.upscaler ? +$("bw-up").value || 0 : 0; }
 function upHint() {

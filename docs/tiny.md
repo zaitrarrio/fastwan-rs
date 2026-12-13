@@ -33,6 +33,35 @@ the required mode, and the decoder's `DecodeState` carries one saved
 input frame per MemBlock across chunk boundaries, so chunked decode is
 exact.
 
+## Decoder choice, and why tiny is TAEHV-only
+
+`--decoder taehv|vae` (aliases `tiny` / `stock`) on `generate`, `serve`
+and `decode-latents` picks the decoder; **TAEHV is the default
+everywhere**. The stock Wan VAE is marginally crisper but ~10× slower
+to decode (0.64 s vs 0.06 s per 33-frame clip on an RTX 4090,
+2026-12-13) and ~508 MB of weights against TAEHV's 23 MB — outside the
+2 GiB tiny budget, so `--profile tiny` rejects `--decoder vae` / `--vae`
+loudly, in both `generate` and `serve`, and a tiny server does not load
+the stock VAE even when `<model-dir>/vae` is present. Outside tiny, the
+choice is orthogonal to the DiT weights:
+
+| DiT weights | `--decoder taehv` (default) | `--decoder vae` (stock) |
+|---|---|---|
+| native (bf16/f16) | ✓ | ✓ |
+| int8 (`--weights int8`) | ✓ | ✓ |
+| int4 (`--weights int4-hqq-g64[-ffn]`) | ✓ (the tiny profile's decoder) | ✓ (not under `--profile tiny`) |
+| sim3 (`--weights sim3-hqq-g64`, quality experiment) | ✓ | ✓ |
+
+**2-bit is not a variant**: `sim2` collapsed to woven noise under both
+decoders (2026-12-13) and is not shipped or offered; 3-bit keeps the
+scene but is clearly degraded, not a Q4 replacement. Evidence:
+[`runs/2026-12-13-q3-q4-vae-taehv/REPORT.md`](runs/2026-12-13-q3-q4-vae-taehv/REPORT.md).
+A latent file from the tiny split decodes either way once it leaves the
+tiny profile: `fastwan decode-latents --decoder vae --vae <model-dir>/vae
+--latents clip.safetensors` (no `--tae` needed), or with TAEHV by
+default. `--causal`, `--synthetic` and the in-browser (WebGPU) mode are
+TAEHV-only, loudly where a flag could ask otherwise.
+
 ## Local tiny (no server)
 
 Precomputed embeddings only — ad-hoc locally would require shipping
@@ -48,7 +77,8 @@ fastwan generate --profile tiny --transformer dit-q4.safetensors \
 
 Tiny rejects, loudly, instead of silently running a bigger job:
 non-Q4 `--weights`, `--causal`, explicit `--attention vsa`, any
-`--prompt` / `--text-encoder` / `--tokenizer`, `--upscale`, a missing
+`--prompt` / `--text-encoder` / `--tokenizer`, `--upscale`,
+`--decoder vae` / `--vae` (TAEHV only, above), a missing
 `--embeds`, and any geometry whose peak exceeds 2 GiB. Sizes other
 than the default are allowed when the budget still fits.
 
@@ -81,14 +111,20 @@ the CLI's `fastwan decode-latents`, and the browser's
 # Server (does the heavy work; keep --allow-origin for the browser page):
 fastwan serve --profile tiny --model-dir <FastWan checkout> \
     --allow-origin https://fastwan.pages.dev --embed-cache cache/
-# Decode-only, locally or in the browser:
+# Decode-only, locally or in the browser (TAEHV default; outside the
+# tiny profile the same latents also decode with the stock VAE:
+# --decoder vae --vae <model-dir>/vae, no --tae needed):
 fastwan decode-latents --tae taew2_1.safetensors --latents clip.safetensors --out out.y4m
 ```
 
 ### Server API (tiny)
 
 - `GET /api/info` — the health endpoint. Adds `profile: "tiny"`,
-  `latents: true`, `embed_cache: bool`, `text_quant: "q8"|"q4"|"fp16"`.
+  `latents: true`, `embed_cache: bool`, `text_quant: "q8"|"q4"|"fp16"`,
+  and (every profile) `decoder` (the primary, `"taehv"` unless
+  `--decoder vae`) + `decoders` (every decoder resident; a standard
+  server with both weights lists `["taehv", "vae"]`, tiny/synthetic
+  list `["taehv"]` only).
 - `POST /api/generate-latents` — `{prompt, width?, height?, frames?,
   seed?}` → `{id, seed, output: "latents"}`. `prompt` is a raw string
   (ad-hoc: the server encodes it with its resident UMT5) or, in
@@ -100,7 +136,12 @@ fastwan decode-latents --tae taew2_1.safetensors --latents clip.safetensors --ou
 - `GET /api/jobs/<id>/latents` — `application/octet-stream`, the latent
   file. 409 while the job is not done; 409 for a video job.
 - `POST /api/generate` stays as the decoded-video fallback (same
-  request shape, `upscale?` allowed). `--synthetic` and the
+  request shape, `upscale?` allowed). Both POST endpoints accept an
+  optional `"decoder": "taehv"|"vae"` (aliases `"tiny"`/`"stock"`);
+  on latents it is validated though latents are decoder-independent,
+  and an unavailable pick is a loud 400 naming the fix, never a silent
+  fallback. Job status reports the picked `decoder` (`null` = primary).
+  `--synthetic` and the
   `--allow-origin` CORS guard (plus the JSON/Origin CSRF guard on both
   POST endpoints) are unchanged.
 
@@ -145,7 +186,11 @@ cache hit. There is no separate "save" button, and
 gallery's prompt list, and a line there without its embedding file
 would break the browser gallery.
 
-The studio plays decoded video (`POST /api/generate`); the latents
+When the engine offers both decoders, the studio shows a Decoder
+selector (Tiny VAE (TAEHV) / Stock VAE, remembered across visits) and
+sends the pick with the generate request; in-browser (WebGPU) mode
+stays TAEHV and says so under the controls. The studio plays decoded
+video (`POST /api/generate`); the latents
 endpoint (`POST /api/generate-latents`) is the API for decode-only
 clients (`fastwan decode-latents`, the browser's `decodeLatents`).
 Wiring the served studio to latents would need the wasm engine

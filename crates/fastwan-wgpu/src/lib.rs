@@ -34,6 +34,7 @@ const FLASH_H: &str = include_str!("shaders/flash_h.wgsl");
 const F16_MIN_ROWS: usize = 1024;
 const CONV: &str = include_str!("shaders/conv.wgsl");
 const ATTN: &str = include_str!("shaders/attention.wgsl");
+const ATTN_WIDE: &str = include_str!("shaders/attention_wide.wgsl");
 const NORM: &str = include_str!("shaders/norm.wgsl");
 const HEADS: &str = include_str!("shaders/head_split.wgsl");
 const ELEM: &str = include_str!("shaders/elementwise.wgsl");
@@ -1881,6 +1882,47 @@ impl Backend for Wgpu {
 
     fn tanh_clamp(&self, x: &GBuf, n: usize, s: f32) {
         self.elementwise(2, x, None, None, n, [0; 8], [s, 0.0]);
+    }
+
+    fn channel_rms(
+        &self,
+        x: &GBuf,
+        frames: usize,
+        c: usize,
+        plane: usize,
+        gamma: &GBuf,
+        silu: bool,
+    ) {
+        // extra = [dim, gate, has_aux, c, t, hh, ww, pp]
+        let extra = [c as u32, silu as u32, 0, 0, 0, plane as u32, 0, 0];
+        self.elementwise(6, x, None, Some(gamma), frames * plane, extra, [0.0, 0.0]);
+    }
+
+    fn transpose(&self, x: &GBuf, rows: usize, cols: usize, out: &GBuf) {
+        let extra = [cols as u32, 0, 0, 0, 0, rows as u32, 0, 0];
+        self.elementwise(7, out, Some(x), None, rows * cols, extra, [0.0, 0.0]);
+    }
+
+    fn attention_wide(
+        &self,
+        q: &GBuf,
+        k: &GBuf,
+        v: &GBuf,
+        sq: usize,
+        sk: usize,
+        d: usize,
+        out: &GBuf,
+    ) {
+        assert!(d <= 384, "attention_wide kernel supports d <= 384");
+        self.work(4.0 * (sq * sk * d) as f64);
+        let pipe = self.pipeline("attention_wide", || ATTN_WIDE.to_string());
+        let p = [
+            sq as u32,
+            sk as u32,
+            d as u32,
+            (1.0 / (d as f32).sqrt()).to_bits(),
+        ];
+        self.dispatch(&pipe, &p, &[q, k, v, out], Self::grid(sq.div_ceil(64)));
     }
 }
 
