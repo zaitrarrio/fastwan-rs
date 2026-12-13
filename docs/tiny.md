@@ -37,9 +37,10 @@ exact.
 
 `--decoder taehv|vae` (aliases `tiny` / `stock`) on `generate`, `serve`
 and `decode-latents` picks the decoder; **TAEHV is the default
-everywhere**. The stock Wan VAE is marginally crisper but ~10× slower
-to decode (0.64 s vs 0.06 s per 33-frame clip on an RTX 4090,
-2026-12-13) and ~508 MB of weights against TAEHV's 23 MB — outside the
+everywhere**. The stock Wan VAE is marginally crisper but much slower
+to decode (diffusers on an RTX 4090: 0.64 s vs 0.06 s per 33-frame
+clip, 2026-12-13; this engine's CUDA decoder: 6.1 s vs 0.27 s on an
+RTX 2000 Ada) and ~508 MB of weights against TAEHV's 23 MB — outside the
 2 GiB tiny budget, so `--profile tiny` rejects `--decoder vae` / `--vae`
 loudly, in both `generate` and `serve`, and a tiny server does not load
 the stock VAE even when `<model-dir>/vae` is present. Outside tiny, the

@@ -538,6 +538,7 @@ pub trait Backend {
     /// per `(frame, position)`, `x ← x / ‖x‖₂ · √c · gamma[c]` (diffusers
     /// `WanRMS_norm`: `F.normalize` over channels, eps 1e-12), then SiLU
     /// when `silu`. The stock Wan VAE's norm; TAEHV does not use it.
+    #[allow(clippy::too_many_arguments)]
     fn channel_rms(
         &self,
         x: &Self::Buf,
@@ -554,6 +555,7 @@ pub trait Backend {
     /// Single-head softmax attention at any head dim (the stock Wan VAE's
     /// mid block is one 384-wide head, past the fused kernels' 128 cap):
     /// `q`/`k`/`v` are `[sq|sk, d]`, `out` is `[sq, d]`, scale `1/√d`.
+    #[allow(clippy::too_many_arguments)]
     fn attention_wide(
         &self,
         q: &Self::Buf,

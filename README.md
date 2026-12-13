@@ -42,8 +42,10 @@ gives a different sample per seed rather than a worse one; peak VRAM 3.4 GB
 frames. **TAEHV is the default everywhere** — nothing changes unless you
 ask. The stock Wan VAE is marginally crisper (same-latents TAEHV-vs-VAE
 PSNR 29.3 / 26.7 / 20.9 dB on the 2026-12-13 prompts, frames
-near-indistinguishable at 480×272) but ~10× slower to decode (**0.64 s vs
-0.06 s per 33-frame clip on an RTX 4090**, 2026-12-13) and its weights are
+near-indistinguishable at 480×272) but much slower to decode (diffusers
+on an RTX 4090: 0.64 s vs 0.06 s per 33-frame clip, 2026-12-13; this
+engine's CUDA decoder measured 6.1 s vs TAEHV's 0.27 s on an RTX 2000
+Ada — the stock VAE is ~30 TFLOP of causal convs) and its weights are
 ~508 MB (`vae/diffusion_pytorch_model.safetensors`, encoder included)
 against TAEHV's 23 MB. Evidence:
 [`docs/runs/2026-12-13-q3-q4-vae-taehv/`](docs/runs/2026-12-13-q3-q4-vae-taehv/REPORT.md).

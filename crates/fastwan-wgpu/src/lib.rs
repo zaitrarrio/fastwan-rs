@@ -1884,6 +1884,7 @@ impl Backend for Wgpu {
         self.elementwise(2, x, None, None, n, [0; 8], [s, 0.0]);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn channel_rms(
         &self,
         x: &GBuf,
@@ -1903,6 +1904,7 @@ impl Backend for Wgpu {
         self.elementwise(7, out, Some(x), None, rows * cols, extra, [0.0, 0.0]);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attention_wide(
         &self,
         q: &GBuf,

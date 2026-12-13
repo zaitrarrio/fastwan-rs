@@ -1608,6 +1608,7 @@ impl Backend for Cuda {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn channel_rms(
         &self,
         x: &CuBuf,
@@ -1649,6 +1650,7 @@ impl Backend for Cuda {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attention_wide(
         &self,
         q: &CuBuf,

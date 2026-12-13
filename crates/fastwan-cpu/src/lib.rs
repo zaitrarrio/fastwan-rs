@@ -825,6 +825,7 @@ impl Backend for Cpu {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn channel_rms(
         &self,
         x: &CpuBuf,
@@ -860,6 +861,7 @@ impl Backend for Cpu {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attention_wide(
         &self,
         q: &CpuBuf,
