@@ -58,7 +58,7 @@ mod web {
         mobile: bool,
         /// Set by `stop()`: a long video ends after the block in progress.
         stop: std::cell::Cell<bool>,
-        /// Clip attention: `None` = the model's default (VSA from 81 frames).
+        /// Clip attention: `None` = the model's default (dense; VSA is opt-in).
         attention: std::cell::Cell<Option<fastwan_model::Attention>>,
         /// Long videos keep the K/V cache as 16-bit values (half its memory);
         /// on by default on phones.
@@ -518,7 +518,7 @@ mod web {
         }
 
         /// Clip attention: "dense", "vsa", or "" / "auto" for the default
-        /// (VSA from 81 frames on a VSA checkpoint, dense below).
+        /// (dense; VSA only when explicitly requested).
         #[wasm_bindgen(js_name = setAttention)]
         pub fn set_attention(&self, mode: &str) -> Result<(), JsValue> {
             let a = match mode {

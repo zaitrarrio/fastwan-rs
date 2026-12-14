@@ -245,7 +245,7 @@ fn bf(x: Vec<f32>) -> Vec<f32> {
 
 fn vsa_real<B: Backend>(p: &mut Pair<'_, B>, rng: &mut Rng) {
     let (be, cpu) = (p.be, &Cpu);
-    for &(grid, heads) in &[((21, 17, 30), 2), ((21, 30, 52), 1)] {
+    for &(grid, heads) in &[((21, 17, 30), 2), ((21, 30, 52), 1), ((9, 17, 30), 12)] {
         let (d, sparsity) = (128, 0.8);
         let spec = fastwan_core::vsa::VsaSpec::new(grid, heads, d, sparsity);
         let s = spec.plan.seq;

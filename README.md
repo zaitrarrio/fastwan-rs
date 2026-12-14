@@ -14,9 +14,17 @@ model and written for consumer hardware instead of a datacenter.
 | backend | runs on | precision | status |
 |---|---|---|---|
 | `wgpu` | **NVIDIA, AMD, Intel, Apple**: Vulkan / DX12 / Metal, and browsers | f32 activations, f16 weights | conformance passes on an RTX 4090 (Vulkan); **832×480×81 clip in 42.7 s** (12.9 s per DMD step with VSA + 3.5 s TAEHV) |
-| `cuda` | NVIDIA sm_80+ | bf16, cuBLAS GEMMs, tensor-core attention + VSA | conformance passes on an RTX 4090; **832×480×81 clip in 6.9 s** (1.35 s per DMD step with VSA + TAEHV) |
+| `cuda` | NVIDIA sm_80+ | bf16, cuBLAS GEMMs, tensor-core attention + VSA | conformance passes on an RTX 4090; **832×480×81 clip in 6.4 s** (1.97 s per DMD step, dense attention + TAEHV; 3.9 s with opt-in VSA) |
 | `metal` | **Apple Silicon Macs** (macOS 13+, `--features metal`) | f32 activations, f16/Q8/Q4 weights, native Metal kernels | **not yet verified on hardware** — `fastwan check --backend metal` on a Mac is the gate ([`docs/metal.md`](docs/metal.md), [`docs/nomac-test.md`](docs/nomac-test.md)) |
 | `cpu` | anywhere | f32 | the reference every backend is checked against |
+
+**Attention default is dense.** VSA (`--attention vsa`) is opt-in for speed
+only: at FastWan's distillation sparsity 0.8 it duplicates subjects at
+832×480×81 (two trains, 2–3 balls, seed 7), and a torch reimplementation of
+the exact upstream VSA semantics does the same, so the loss is intrinsic to
+VSA@0.8 on this 3-step DMD checkpoint, not a kernel bug (CUDA vs CPU
+reference at the real grid: rel-L2 0.0022). Sparsity 0.6 still duplicates;
+0.4 costs more per step than dense. Measured 2026-12-13 on an RTX 4090.
 
 **VRAM** (measured on an RTX 4090, `docs/runs/2026-11-03-vast-4090-vram`):
 CUDA 5.0 GB peak for 832×480×81 (3.6 GB at 480×272×33); WebGPU 7.2 GB

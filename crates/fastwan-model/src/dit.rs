@@ -257,11 +257,6 @@ struct TimeEmbed {
     head_table: Vec<f32>,
 }
 
-/// `Attention` left to the default uses VSA only from this many latent frames
-/// (81 video frames, FastWan's training length): shorter clips decay at the
-/// end under VSA, so they get dense attention.
-pub const VSA_MIN_LATENT_FRAMES: usize = 21;
-
 pub struct WanDit<B: Backend> {
     pub cfg: WanConfig,
     patch: Linear<B>,
@@ -290,9 +285,33 @@ pub struct Prompt<B: Backend> {
 pub enum Attention {
     Dense,
     /// Video sparse attention keeping `1 − sparsity` of the key tiles.
+    /// Opt-in only: see [`resolve_attention`].
     Vsa {
         sparsity: f64,
     },
+}
+
+/// The attention a clip runs when the caller does not pick one: dense, at
+/// every length.
+///
+/// VSA was the auto default at 81 frames (FastWan's distillation length and
+/// sparsity 0.8) until 2026-12-13, when it was shown to duplicate subjects
+/// there — two trains, 2–3 balls at 832×480×81, seed 7 — while dense renders
+/// one coherent subject. The kernels are not the cause (CUDA vs CPU reference
+/// at the real grid, all 12 heads: rel-L2 0.0022, cosine 0.999997; scalar and
+/// tensor-core fine kernels produce the same scene), and neither is the gate
+/// (the checkpoint's `to_gate_compress` weights have std ≈ 4e-5, so the
+/// coarse term is negligible; VSA with every tile selected matches dense).
+/// A torch reimplementation of the exact upstream VSA semantics on the same
+/// checkpoint and DMD sampler duplicates subjects the same way, so this is
+/// faithful-but-lossy upstream VSA at sparsity 0.8 on a 3-step DMD model, not
+/// a local bug. Lower sparsity is not a reliable fix either: 0.6 still
+/// duplicates both subjects in this engine, and 0.4 fixes the train but not
+/// the ball while costing more per step than dense (2.05 s vs 1.97 s on an
+/// RTX 4090; VSA 0.8 is 1.12 s, 0.6 is 1.59 s). VSA stays available as an
+/// explicit opt-in for speed.
+pub fn resolve_attention(requested: Option<Attention>) -> Attention {
+    requested.unwrap_or(Attention::Dense)
 }
 
 pub struct Workspace<B: Backend> {
@@ -589,9 +608,8 @@ impl<B: Backend> WanDit<B> {
         self.blocks.iter().all(|b| b.gate.is_some())
     }
 
-    /// `attention: None` picks VSA at the default sparsity on a VSA checkpoint
-    /// (what it was distilled with) when the backend can run it, and dense
-    /// attention otherwise (and below [`VSA_MIN_LATENT_FRAMES`]).
+    /// `attention: None` picks dense attention (see [`resolve_attention`]);
+    /// VSA runs only when explicitly requested.
     pub fn workspace(
         &self,
         be: &B,
@@ -605,21 +623,7 @@ impl<B: Backend> WanDit<B> {
         let d = c.dim();
         let chunk = ffn_chunk.clamp(1, s);
         let rope = rope_table(c, grid, 0);
-        // Auto: VSA only at the clip length FastWan was distilled at. Shorter
-        // clips under VSA lose their last frames to blocky noise (17 to 65
-        // frames, both sizes, CUDA and WebGPU alike) while dense attention
-        // stays clean, at about the same cost there
-        // (docs/runs/2026-11-14-vast-4090-short-clips-vsa).
-        let vsa_ok = grid.0 >= VSA_MIN_LATENT_FRAMES;
-        let attention = attention.unwrap_or(
-            if vsa_ok && self.has_vsa_gates() && be.vsa_supported(c.head_dim) {
-                Attention::Vsa {
-                    sparsity: fastwan_core::vsa::DEFAULT_SPARSITY,
-                }
-            } else {
-                Attention::Dense
-            },
-        );
+        let attention = resolve_attention(attention);
         let vsa = match attention {
             Attention::Vsa { sparsity } => {
                 assert!(
@@ -892,5 +896,26 @@ impl<B: Backend> WanDit<B> {
             0,
         );
         be.unpatchify(&ws.patches, c.out_channels, t, lh, lw, c.patch, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Attention, resolve_attention};
+
+    #[test]
+    fn default_attention_is_dense() {
+        // Regression (2026-12-13): auto must not select VSA at 81 frames;
+        // upstream-faithful VSA at sparsity 0.8 duplicates subjects there.
+        assert_eq!(resolve_attention(None), Attention::Dense);
+    }
+
+    #[test]
+    fn explicit_attention_is_kept() {
+        assert_eq!(
+            resolve_attention(Some(Attention::Vsa { sparsity: 0.8 })),
+            Attention::Vsa { sparsity: 0.8 }
+        );
+        assert_eq!(resolve_attention(Some(Attention::Dense)), Attention::Dense);
     }
 }
