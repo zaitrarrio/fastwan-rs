@@ -60,10 +60,14 @@ enum Profile {
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
 enum AttnKind {
-    /// VSA on a checkpoint that carries to_gate_compress (FastWan) at 81+ frames
-    /// (shorter clips decay at the end under VSA), dense otherwise.
+    /// Dense attention at every length (the default). VSA at FastWan's
+    /// distillation sparsity duplicates subjects at 81 frames, so it is
+    /// opt-in only.
     Auto,
     Dense,
+    /// Video sparse attention: faster per step, but lossy — at sparsity 0.8
+    /// subjects duplicate/morph at 832x480x81. Needs a checkpoint with
+    /// to_gate_compress (FastWan).
     Vsa,
 }
 

@@ -784,7 +784,7 @@ async function bwLoad() {
   // ?kernels=LINEAR,FLASH picks the WebGPU kernels (A/B runs); empty = defaults.
   bw.eng = await bw.mod.createEngine(bw.manifest.model, new URLSearchParams(location.search).get("kernels") || "", MOBILE, F16); bw.upLoaded = false; bw.upAttached = false;
   if (new URLSearchParams(location.search).has("nokeep")) bw.eng.setKeepAlive?.(false); // diagnostics
-  // ?attention=dense|vsa forces the clip attention (default: VSA from 81 frames).
+  // ?attention=dense|vsa forces the clip attention (default: dense; VSA is opt-in).
   bw.eng.setAttention?.(new URLSearchParams(location.search).get("attention") || "");
   // ?halfkv=1|0 forces the 16-bit long-video cache (default: phones only).
   const hk = new URLSearchParams(location.search).get("halfkv"); if (hk) bw.eng.setHalfKv?.(hk === "1");
