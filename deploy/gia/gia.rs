@@ -17,6 +17,52 @@ const MAX_RAW: usize = 14 + 512 * 4096 * 2;
 const VIDEO_LIMIT: u64 = 30_000_000;
 
 
+const UMT5_DIR: &str = "/runpod-volume/weights/gia-text/umt5-xxl_wan_v1";
+
+fn prompt(input: &Value) -> Result<&str> {
+    ensure!(input.as_object().is_some_and(|m| m.len() == 1), "invalid request");
+    let text = input["prompt"].as_str().context("missing prompt")?.trim();
+    ensure!(!text.is_empty() && text.len() <= 16_384, "invalid prompt");
+    Ok(text)
+}
+
+// PromptEncoder pads the final activations to 512 rows. Export only the real
+// token rows, including EOS, rounded to nearest BF16 with ties to even.
+fn emb1(tokens: usize, padded: &[f32]) -> Result<Vec<u8>> {
+    ensure!((1..=512).contains(&tokens) && padded.len() == 512 * 4096, "invalid shape");
+    let mut bytes = Vec::with_capacity(14 + tokens * 8192);
+    bytes.extend_from_slice(b"EMB1\x01\x01");
+    bytes.extend_from_slice(&(tokens as u32).to_be_bytes());
+    bytes.extend_from_slice(&4096u32.to_be_bytes());
+    for &v in &padded[..tokens * 4096] {
+        ensure!(v.is_finite(), "nonfinite activation");
+        let bits = v.to_bits();
+        let bf = ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16;
+        ensure!(bf & 0x7f80 != 0x7f80, "BF16 overflow");
+        bytes.extend_from_slice(&bf.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+fn embeddings(text: &str) -> Result<Option<Vec<u8>>> {
+    use fastwan_text::{PromptEncoder, Umt5Config};
+    use std::sync::OnceLock;
+    // The shared busy guard serializes initialization and inference. Allow a
+    // failed mount to recover on the next request without restarting FastWan.
+    static ENCODER: OnceLock<PromptEncoder> = OnceLock::new();
+    if ENCODER.get().is_none() {
+        let root = std::env::var_os("FASTWAN_UMT5_DIR").map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(UMT5_DIR));
+        ensure!(root.is_absolute() && root.is_dir(), "missing encoder mount");
+        let enc = PromptEncoder::open(&root.join("tokenizer.json"), &root, Umt5Config::xxl())?;
+        let _ = ENCODER.set(enc);
+    }
+    let enc = ENCODER.get().context("encoder unavailable")?;
+    let n = enc.token_count(text)?;
+    if !(1..=512).contains(&n) { return Ok(None); }
+    Ok(Some(emb1(n, &enc.encode(text)?)?))
+}
+
 struct Request {
     width: u32,
     height: u32,
@@ -170,7 +216,8 @@ fn handle(mut req:HttpRequest,token:&str,busy:&AtomicBool) {
     if req.method()==&Method::Get && matches!(req.url(),"/ping"|"/health"|"/healthz") {
         reply(req,200,"ok");return
     }
-    if req.method()!=&Method::Post || req.url()!="/generate" {reply(req,404,"unknown route");return}
+    let encode = req.url() == "/embeddings";
+    if req.method()!=&Method::Post || (!encode && req.url()!="/generate") {reply(req,404,"unknown route");return}
     let provided=req.headers().iter().find(|h|h.field.equiv("X-Gia-Token")).map(|h|h.value.as_str()).unwrap_or("");
     if !bool::from(token.as_bytes().ct_eq(provided.as_bytes())){reply(req,401,"unauthorized");return}
     if !req.headers().iter().any(|h|h.field.equiv("Content-Type") &&
@@ -181,12 +228,25 @@ fn handle(mut req:HttpRequest,token:&str,busy:&AtomicBool) {
     impl Drop for Guard<'_> {fn drop(&mut self){self.0.store(false,Ordering::Release);}}
     let _guard=Guard(busy);
     let mut buf=Vec::new();
-    const LIMIT:u64=5_600_000;
-    if req.body_length().is_some_and(|n|n>LIMIT as usize) ||
-        req.as_reader().take(LIMIT+1).read_to_end(&mut buf).is_err() || buf.len()>LIMIT as usize {
+    let limit: u64 = if encode { 65_536 } else { 5_600_000 };
+    if req.body_length().is_some_and(|n|n>limit as usize) ||
+        req.as_reader().take(limit+1).read_to_end(&mut buf).is_err() || buf.len()>limit as usize {
         reply(req,413,"too large");return
     }
     let Ok(input)=serde_json::from_slice::<Value>(&buf) else {reply(req,400,"invalid JSON");return};
+    if encode {
+        let Ok(text) = prompt(&input) else {reply(req,400,"invalid prompt");return};
+        match embeddings(text) {
+            Ok(Some(bytes)) => {
+                let _ = req.respond(Response::from_data(bytes)
+                    .with_header(Header::from_bytes("Content-Type","application/octet-stream").unwrap())
+                    .with_header(Header::from_bytes("Cache-Control","no-store").unwrap()));
+            }
+            Ok(None) => reply(req,400,"expected 1 to 512 tokens"),
+            Err(_) => reply(req,503,"embedding unavailable"),
+        }
+        return
+    }
     let Ok(job)=Request::parse(&input) else {reply(req,400,"invalid input");return};
     match render(job) {
         Ok(bytes)=>{
@@ -224,6 +284,36 @@ mod tests {
         w
     }
     fn request() -> Value { json!({"emb1_b64": B64.encode(sample(1))}) }
+
+    #[test]
+    fn native_embeddings_are_unpadded_and_finite() {
+        let mut activations = vec![0.0; 512 * 4096];
+        activations[0] = 1.0;
+        for n in [1, 9, 512] {
+            let wire = emb1(n, &activations).unwrap();
+            assert_eq!(wire, sample(n as u32));
+            convert(&wire).unwrap();
+        }
+        for n in [0, 513] { assert!(emb1(n, &activations).is_err()); }
+        assert!(emb1(1, &activations[..4096]).is_err());
+        for v in [f32::INFINITY, f32::NAN, f32::MAX, -f32::MAX] {
+            activations[0] = v;
+            assert!(emb1(1, &activations).is_err());
+        }
+        for (bits, expected) in [(0x3f808000, 0x3f80u16), (0xbf818000, 0xbf82)] {
+            activations[0] = f32::from_bits(bits);
+            assert_eq!(emb1(1, &activations).unwrap()[14..16], expected.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn only_plain_prompts() {
+        for input in [json!({}), json!({"prompt":null}), json!({"prompt":" "}),
+            json!({"prompt":"ok", "path":"/tmp"}), json!({"prompt":"x".repeat(16385)})] {
+            assert!(prompt(&input).is_err());
+        }
+        assert_eq!(prompt(&json!({"prompt":" café ☀  "})).unwrap(), "café ☀");
+    }
 
     #[test]
     fn strict_bf16_wire() {
